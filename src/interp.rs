@@ -8,8 +8,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::rc::Rc;
 
+#[path = "obj.rs"]
+mod obj;
 #[path = "vm.rs"]
 mod vm;
+use obj::Obj;
 pub use vm::{compile, Code};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,8 +49,8 @@ pub enum Value<'a> {
     Tuple(Rc<Vec<Value<'a>>>),
     // Type, field and variant names point into the program text: building a
     // value never allocates for its name.
-    Struct(Rc<StructVal<'a>>),
-    Variant(Rc<VariantVal<'a>>),
+    Struct(Obj<'a, (&'a str, Value<'a>)>),
+    Variant(Obj<'a, Value<'a>>),
     Closure(Rc<Closure<'a>>),
     /// A top-level or built-in function used as a value.
     FnRef(&'a String),
@@ -92,20 +95,8 @@ impl<'a> Value<'a> {
 // million integers takes 16 MB, and moving a value moves two words.
 const _: () = assert!(std::mem::size_of::<Value>() == 16);
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct StructVal<'a> {
-    pub name: &'a str,
-    pub fields: Vec<(&'a str, Value<'a>)>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct VariantVal<'a> {
-    pub name: &'a str,
-    pub fields: Vec<Value<'a>>,
-}
-
 fn struct_val<'a>(name: &'a str, fields: Vec<(&'a str, Value<'a>)>) -> Value<'a> {
-    Value::Struct(Rc::new(StructVal { name, fields }))
+    Value::Struct(Obj::new(name, fields.into_iter()))
 }
 
 /// Shortest text that reads back as the same Float; always has a `.` or
@@ -219,7 +210,7 @@ fn write_repr(v: &Value, out: &mut String) {
             out.push(')');
         }
         Value::Struct(sv) => {
-            let (name, fields) = (sv.name, &sv.fields);
+            let (name, fields) = (sv.name(), sv.fields());
             if name.contains(crate::diag::PRIVATE_MARK) {
                 out.push_str(&crate::diag::clean(name));
             } else {
@@ -237,7 +228,7 @@ fn write_repr(v: &Value, out: &mut String) {
             out.push(')');
         }
         Value::Variant(vv) => {
-            let (name, fields) = (vv.name, &vv.fields);
+            let (name, fields) = (vv.name(), vv.fields());
             if name.contains(crate::diag::PRIVATE_MARK) {
                 out.push_str(&crate::diag::clean(name));
             } else {
@@ -262,8 +253,12 @@ fn write_repr(v: &Value, out: &mut String) {
     }
 }
 
-fn variant<'a>(name: &'a str, fields: Vec<Value<'a>>) -> Value<'a> {
-    Value::Variant(Rc::new(VariantVal { name, fields }))
+fn variant<'a, I>(name: &'a str, fields: I) -> Value<'a>
+where
+    I: IntoIterator<Item = Value<'a>>,
+    I::IntoIter: ExactSizeIterator,
+{
+    Value::Variant(Obj::new(name, fields.into_iter()))
 }
 fn str_val<'a>(s: impl Into<String>) -> Value<'a> {
     Value::Str(Rc::new(s.into()))
@@ -427,12 +422,12 @@ impl<'a> Interp<'a> {
         let out = self.call_fn(f, vec![], f.name_span);
         let _ = std::io::stdout().flush();
         match out {
-            Ok(Value::Variant(v)) if v.name == "Err" => Err(Diag::new(
+            Ok(Value::Variant(v)) if v.name() == "Err" => Err(Diag::new(
                 "R0009",
                 f.name_span,
-                format!("`main` returned an error: {}", display(&v.fields[0])),
+                format!("`main` returned an error: {}", display(&v.fields()[0])),
             )
-            .help(display(&v.fields[0]))),
+            .help(display(&v.fields()[0]))),
             Ok(_) => Ok(()),
             Err(Ctrl::Err(d)) => Err(*d),
             Err(_) => unreachable!("control flow escaped main"),
@@ -976,7 +971,7 @@ impl<'a> Interp<'a> {
                         // Keep the function only: holding the whole value
                         // during the call would make its fields shared.
                         let Value::Struct(sv) = &v else { unreachable!() };
-                        let f = sv.fields.iter().find(|(k, _)| **k == **name).expect("checked field").1.clone();
+                        let f = sv.fields().iter().find(|(k, _)| **k == **name).expect("checked field").1.clone();
                         v = f;
                     }
                     vals.push(v);
@@ -1052,7 +1047,7 @@ impl<'a> Interp<'a> {
                 Value::Closure(Rc::new(Closure { params, body, env: captured, proto: vm::NO_PROTO }))
             }
             ExprKind::Ctor(n) if self.payload_variants.contains(n.as_str()) => Value::FnRef(n),
-            ExprKind::Ctor(n) => variant(n, vec![]),
+            ExprKind::Ctor(n) => variant(n, []),
             ExprKind::CtorCall { args, base: Some(base), .. } => {
                 // Struct update: the new field values first, then `base`
                 // (moved when this is its last use), then overwrite.
@@ -1064,7 +1059,7 @@ impl<'a> Interp<'a> {
                 for (a, val) in args.iter().zip(vals) {
                     let fname = &a.name.as_ref().expect("checked named").0;
                     if let Value::Struct(sv) = &mut v {
-                        let fs = &mut Rc::make_mut(sv).fields;
+                        let fs = sv.fields_mut();
                         fs.iter_mut().find(|(k, _)| **k == **fname).expect("checked field").1 = val;
                     }
                 }
@@ -1097,7 +1092,7 @@ impl<'a> Interp<'a> {
             ExprKind::Call { .. } => self.eval_call(e, env)?,
             ExprKind::Field(b, name, _) => match self.eval_expr(b, env)? {
                 Value::Struct(sv) => {
-                    sv.fields.iter().find(|(k, _)| **k == **name).expect("checked field").1.clone()
+                    sv.fields().iter().find(|(k, _)| **k == **name).expect("checked field").1.clone()
                 }
                 _ => unreachable!(),
             },
@@ -1192,7 +1187,7 @@ impl<'a> Interp<'a> {
                 return Err(rt("R0010", e.span, "no arm of this `match` matched the value".to_string()));
             }
             ExprKind::Try(inner) => match self.eval_expr(inner, env)? {
-                Value::Variant(v) if v.name == "Ok" || v.name == "Some" => v.fields[0].clone(),
+                Value::Variant(v) if v.name() == "Ok" || v.name() == "Some" => v.fields()[0].clone(),
                 other => return Err(Ctrl::Return(other)),
             },
             ExprKind::List(items) => {
@@ -1308,9 +1303,9 @@ impl<'a> Interp<'a> {
         }
         match (a, b) {
             (Value::List(x), Value::List(y)) | (Value::Tuple(x), Value::Tuple(y)) => all(self, x, y, span),
-            (Value::Variant(x), Value::Variant(y)) => Ok(x.name == y.name && all(self, &x.fields, &y.fields, span)?),
+            (Value::Variant(x), Value::Variant(y)) => Ok(x.name() == y.name() && all(self, x.fields(), y.fields(), span)?),
             (Value::Struct(x), Value::Struct(y)) => {
-                let (n, m, x, y) = (x.name, y.name, &x.fields, &y.fields);
+                let (n, m, x, y) = (x.name(), y.name(), x.fields(), y.fields());
                 if n != m || x.len() != y.len() {
                     return Ok(false);
                 }
@@ -1430,8 +1425,8 @@ impl<'a> Interp<'a> {
                 // Bytes that are not UTF-8 become U+FFFD; they do not end the input.
                 let mut raw = Vec::new();
                 match std::io::BufRead::read_until(&mut std::io::stdin().lock(), b'\n', &mut raw) {
-                    Ok(0) | Err(_) => variant("None", vec![]),
-                    Ok(_) => variant("Some", vec![str_val(String::from_utf8_lossy(&raw).trim_end_matches(['\n', '\r']))]),
+                    Ok(0) | Err(_) => variant("None", []),
+                    Ok(_) => variant("Some", [str_val(String::from_utf8_lossy(&raw).trim_end_matches(['\n', '\r']))]),
                 }
             }
             "read_file" | "write_file" if !self.path_allowed(s(&a[0])) => {
@@ -1443,12 +1438,12 @@ impl<'a> Interp<'a> {
                 )));
             }
             "read_file" => match std::fs::read_to_string(s(&a[0])) {
-                Ok(text) => variant("Ok", vec![str_val(text)]),
-                Err(e) => variant("Err", vec![str_val(format!("{}: {e}", s(&a[0])))]),
+                Ok(text) => variant("Ok", [str_val(text)]),
+                Err(e) => variant("Err", [str_val(format!("{}: {e}", s(&a[0])))]),
             },
             "write_file" => match std::fs::write(s(&a[0]), s(&a[1])) {
-                Ok(()) => variant("Ok", vec![Value::Unit]),
-                Err(e) => variant("Err", vec![str_val(format!("{}: {e}", s(&a[0])))]),
+                Ok(()) => variant("Ok", [Value::Unit]),
+                Err(e) => variant("Err", [str_val(format!("{}: {e}", s(&a[0])))]),
             },
             "args" => strs(self.args.clone()),
             "len" => Value::Int(match &a[0] {
@@ -1499,13 +1494,13 @@ impl<'a> Interp<'a> {
             }
             "str" => str_val(self.shown(&a[0], span)?),
             "parse_int" => match s(&a[0]).trim().parse::<i64>() {
-                Ok(n) => variant("Ok", vec![Value::Int(n)]),
-                Err(_) => variant("Err", vec![str_val(format!("cannot parse {:?} as Int", s(&a[0])))]),
+                Ok(n) => variant("Ok", [Value::Int(n)]),
+                Err(_) => variant("Err", [str_val(format!("cannot parse {:?} as Int", s(&a[0])))]),
             },
             "parse_float" => match s(&a[0]).trim().parse::<f64>() {
                 // Digits only: the words `inf` and `nan` are not numbers here.
-                Ok(n) if n.is_finite() && !s(&a[0]).contains(['i', 'I', 'n', 'N']) => variant("Ok", vec![Value::Float(n)]),
-                _ => variant("Err", vec![str_val(format!("cannot parse {:?} as Float", s(&a[0])))]),
+                Ok(n) if n.is_finite() && !s(&a[0]).contains(['i', 'I', 'n', 'N']) => variant("Ok", [Value::Float(n)]),
+                _ => variant("Err", [str_val(format!("cannot parse {:?} as Float", s(&a[0])))]),
             },
             "to_float" => Value::Float(int(&a[0]) as f64),
             "to_int" => {
@@ -1559,20 +1554,20 @@ impl<'a> Interp<'a> {
             }
             "chars" => strs(s(&a[0]).chars().map(|c| c.to_string()).collect()),
             "unwrap_or" => match &a[0] {
-                Value::Variant(v) if v.name == "Some" => v.fields[0].clone(),
+                Value::Variant(v) if v.name() == "Some" => v.fields()[0].clone(),
                 _ => a[1].clone(),
             },
-            "is_some" | "is_ok" => Value::Bool(matches!(&a[0], Value::Variant(v) if v.name == "Some" || v.name == "Ok")),
-            "is_none" | "is_err" => Value::Bool(matches!(&a[0], Value::Variant(v) if v.name == "None" || v.name == "Err")),
+            "is_some" | "is_ok" => Value::Bool(matches!(&a[0], Value::Variant(v) if v.name() == "Some" || v.name() == "Ok")),
+            "is_none" | "is_err" => Value::Bool(matches!(&a[0], Value::Variant(v) if v.name() == "None" || v.name() == "Err")),
             "panic" => return Err(rt("R0007", span, format!("panic: {}", s(&a[0])))),
             "index_of" => match s(&a[0]).find(s(&a[1])) {
                 // Position counted in characters, like `substr` and `len`.
-                Some(byte) => variant("Some", vec![Value::Int(s(&a[0])[..byte].chars().count() as i64)]),
-                None => variant("None", vec![]),
+                Some(byte) => variant("Some", [Value::Int(s(&a[0])[..byte].chars().count() as i64)]),
+                None => variant("None", []),
             },
             "ok" => match &a[0] {
-                Value::Variant(v) if v.name == "Ok" => variant("Some", vec![v.fields[0].clone()]),
-                _ => variant("None", vec![]),
+                Value::Variant(v) if v.name() == "Ok" => variant("Some", [v.fields()[0].clone()]),
+                _ => variant("None", []),
             },
             "abs" => match &a[0] {
                 Value::Float(f) => Value::Float(f.abs()),
@@ -1659,10 +1654,10 @@ impl<'a> Interp<'a> {
             }
             "find" => {
                 let l = items(&a[0]).clone();
-                let mut out = variant("None", vec![]);
+                let mut out = variant("None", []);
                 for x in l.iter() {
                     if self.call1(&a[1], x.clone(), span)? == Value::Bool(true) {
-                        out = variant("Some", vec![x.clone()]);
+                        out = variant("Some", [x.clone()]);
                         break;
                     }
                 }
@@ -1680,8 +1675,8 @@ impl<'a> Interp<'a> {
             "get" => {
                 let Value::Map(m) = &a[0] else { unreachable!() };
                 match m.get(&to_key(&a[1])) {
-                    Some(v) => variant("Some", vec![v.clone()]),
-                    None => variant("None", vec![]),
+                    Some(v) => variant("Some", [v.clone()]),
+                    None => variant("None", []),
                 }
             }
             "has" => {
@@ -1733,12 +1728,12 @@ impl<'a> Interp<'a> {
                 list_val(m.iter().map(|(k, v)| Value::Tuple(Rc::new(vec![key_value(k), v.clone()]))).collect())
             }
             "first" => match items(&a[0]).first() {
-                Some(v) => variant("Some", vec![v.clone()]),
-                None => variant("None", vec![]),
+                Some(v) => variant("Some", [v.clone()]),
+                None => variant("None", []),
             },
             "last" => match items(&a[0]).last() {
-                Some(v) => variant("Some", vec![v.clone()]),
-                None => variant("None", vec![]),
+                Some(v) => variant("Some", [v.clone()]),
+                None => variant("None", []),
             },
             "pop" => {
                 let mut l = a.pop().unwrap();
@@ -1779,15 +1774,15 @@ impl<'a> Interp<'a> {
                 None => return Err(rt("R0002", span, format!("{} is not a valid character code", int(&a[0])))),
             },
             "map_err" => match &a[0] {
-                Value::Variant(v) if v.name == "Err" => {
-                    let e = self.call_value(&a[1], vec![v.fields[0].clone()], span)?;
-                    variant("Err", vec![e])
+                Value::Variant(v) if v.name() == "Err" => {
+                    let e = self.call_value(&a[1], vec![v.fields()[0].clone()], span)?;
+                    variant("Err", [e])
                 }
                 ok => ok.clone(),
             },
             "ok_or" => match &a[0] {
-                Value::Variant(v) if v.name == "Some" => variant("Ok", vec![v.fields[0].clone()]),
-                _ => variant("Err", vec![a[1].clone()]),
+                Value::Variant(v) if v.name() == "Some" => variant("Ok", [v.fields()[0].clone()]),
+                _ => variant("Err", [a[1].clone()]),
             },
             other => unreachable!("unknown builtin `{other}`"),
         })
@@ -1886,7 +1881,7 @@ fn place_mut<'e, 'a>(e: &Expr, env: &'e mut Env<'a>) -> Option<&'e mut Value<'a>
         ExprKind::Var(n) => env.vars.iter_mut().rev().find(|(name, _)| *name == n.as_str()).map(|(_, v)| v),
         ExprKind::Field(b, name, _) => match place_mut(b, env)? {
             Value::Struct(sv) => {
-                Rc::make_mut(sv).fields.iter_mut().find(|(k, _)| **k == **name).map(|(_, v)| v)
+                sv.fields_mut().iter_mut().find(|(k, _)| **k == **name).map(|(_, v)| v)
             }
             _ => None,
         },
@@ -1930,7 +1925,7 @@ fn get_path<'a>(slot: &Value<'a>, path: &[Acc<'a>]) -> R<'a, Value<'a>> {
     let Some(first) = path.first() else { return Ok(slot.clone()) };
     match (first, slot) {
         (Acc::Field(name), Value::Struct(sv)) => {
-            get_path(&sv.fields.iter().find(|(k, _)| **k == **name).expect("checked field").1, &path[1..])
+            get_path(&sv.fields().iter().find(|(k, _)| **k == **name).expect("checked field").1, &path[1..])
         }
         (Acc::Index(Value::Int(i), span), Value::List(items)) => {
             if *i < 0 || *i as usize >= items.len() {
@@ -1953,7 +1948,7 @@ fn set_path<'a>(slot: &mut Value<'a>, path: &[Acc<'a>], val: Value<'a>) -> R<'a,
     };
     match (first, slot) {
         (Acc::Field(name), Value::Struct(sv)) => {
-            let fs = &mut Rc::make_mut(sv).fields;
+            let fs = sv.fields_mut();
             let f = fs.iter_mut().find(|(k, _)| **k == **name).expect("checked field");
             set_path(&mut f.1, &path[1..], val)
         }
@@ -1996,8 +1991,8 @@ fn match_pat<'a>(p: &'a Pattern, v: &Value<'a>, binds: &mut Vec<(&'a str, Value<
             subs.len() == fields.len() && subs.iter().zip(fields.iter()).all(|(sp, fv)| match_pat(sp, fv, binds))
         }
         (PatKind::Variant(name, subs), Value::Variant(vv)) => {
-            let fields = &vv.fields;
-            **name == *vv.name
+            let fields = vv.fields();
+            **name == *vv.name()
                 && subs.len() == fields.len()
                 && subs.iter().zip(fields.iter()).all(|(sp, fv)| match_pat(sp, fv, binds))
         }

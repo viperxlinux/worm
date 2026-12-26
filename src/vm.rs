@@ -449,7 +449,7 @@ impl<'a, 'c> Fc<'a, 'c> {
                     Value::FnRef(n)
                 } else {
                     let i = self.cx.name(n);
-                    variant(self.cx.code.names[i as usize], vec![])
+                    variant(self.cx.code.names[i as usize], [])
                 };
                 let k = self.cx.konst(v);
                 self.emit(Op::LoadK { dst, k });
@@ -1479,7 +1479,7 @@ fn take_slot<'r, 'a>(p: &TakePlace<'a>, regs: &'r mut [Value<'a>]) -> Option<&'r
     let mut slot = &mut regs[p.root as usize];
     for (s, i) in p.steps.iter().zip(idx) {
         slot = match (s, slot) {
-            (Step::Field(name), Value::Struct(sv)) => Rc::make_mut(sv).fields.iter_mut().find(|(k, _)| **k == **name).map(|(_, v)| v)?,
+            (Step::Field(name), Value::Struct(sv)) => sv.fields_mut().iter_mut().find(|(k, _)| **k == **name).map(|(_, v)| v)?,
             (Step::Index(_), Value::List(items)) => match i {
                 Some(Value::Int(n)) if n >= 0 && (n as usize) < items.len() => {
                     let len = items.len();
@@ -1839,7 +1839,7 @@ impl<'a> Interp<'a> {
                 Op::Field { dst, src, name, take: consume } => {
                     let name = self.code_ref().names[name as usize];
                     let v = match &regs[src as usize] {
-                        Value::Struct(sv) => sv.fields[field_pos(&sv.fields, name)].1.clone(),
+                        Value::Struct(sv) => sv.fields()[field_pos(sv.fields(), name)].1.clone(),
                         other => unreachable!("field of {other:?}"),
                     };
                     if consume {
@@ -1878,7 +1878,7 @@ impl<'a> Interp<'a> {
                     let name = self.code_ref().names[name as usize];
                     match &mut regs[root as usize] {
                         Value::Struct(sv) => {
-                            let fs = &mut Rc::make_mut(sv).fields;
+                            let fs = sv.fields_mut();
                             let i = field_pos(fs, name);
                             fs[i].1 = v;
                         }
@@ -1937,7 +1937,7 @@ impl<'a> Interp<'a> {
                 }
                 Op::TestVariant { src, name, n, to } => {
                     let same = match &regs[src as usize] {
-                        Value::Variant(v) => v.fields.len() == n as usize && same_name(v.name, self.code_ref().names[name as usize]),
+                        Value::Variant(v) => v.fields().len() == n as usize && same_name(v.name(), self.code_ref().names[name as usize]),
                         _ => false,
                     };
                     if !same {
@@ -1946,7 +1946,7 @@ impl<'a> Interp<'a> {
                 }
                 Op::Item { dst, src, i } => {
                     let v = match &regs[src as usize] {
-                        Value::Variant(v) => v.fields[i as usize].clone(),
+                        Value::Variant(v) => v.fields()[i as usize].clone(),
                         Value::Tuple(fields) => fields[i as usize].clone(),
                         other => unreachable!("item of {other:?}"),
                     };
@@ -1991,7 +1991,7 @@ impl<'a> Interp<'a> {
                 }
                 Op::Try { dst, src, to } => {
                     let ok = match &regs[src as usize] {
-                        Value::Variant(v) if v.name == "Ok" || v.name == "Some" => Some(v.fields[0].clone()),
+                        Value::Variant(v) if v.name() == "Ok" || v.name() == "Some" => Some(v.fields()[0].clone()),
                         _ => None,
                     };
                     if let Some(v) = ok {
@@ -2050,7 +2050,7 @@ impl<'a> Interp<'a> {
             Op::CallField { dst, name, first, n } => {
                 let name = code.names[name as usize];
                 let fv = match &regs[first as usize] {
-                    Value::Struct(sv) => sv.fields.iter().find(|(k, _)| **k == *name).expect("checked field").1.clone(),
+                    Value::Struct(sv) => sv.fields().iter().find(|(k, _)| **k == *name).expect("checked field").1.clone(),
                     other => unreachable!("field call on {other:?}"),
                 };
                 regs[first as usize] = Value::Unit;
@@ -2067,19 +2067,20 @@ impl<'a> Interp<'a> {
                 regs[dst as usize] = Value::Tuple(Rc::new(items));
             }
             Op::MakeVariant { dst, name, first, n } => {
-                let items: Vec<Value<'a>> = regs[first as usize..first as usize + n as usize].iter_mut().map(take).collect();
-                regs[dst as usize] = variant(code.names[name as usize], items);
+                // The fields go from the registers straight into the value.
+                let v = Obj::new(code.names[name as usize], regs[first as usize..first as usize + n as usize].iter_mut().map(take));
+                regs[dst as usize] = Value::Variant(v);
             }
             Op::MakeStruct { dst, lit, first } => {
                 let lit = &code.lits[lit as usize];
-                let fields: Vec<(&'a str, Value<'a>)> =
-                    lit.fields.iter().zip(&lit.order).map(|(name, ai)| (*name, take(&mut regs[first as usize + *ai as usize]))).collect();
-                regs[dst as usize] = struct_val(lit.name, fields);
+                let fields = lit.fields.iter().zip(&lit.order).map(|(name, ai)| (*name, take(&mut regs[first as usize + *ai as usize])));
+                let v = Obj::new(lit.name, fields);
+                regs[dst as usize] = Value::Struct(v);
             }
             Op::Update { dst, names, first, base } => {
                 let mut v = take(&mut regs[base as usize]);
                 if let Value::Struct(sv) = &mut v {
-                    let fs = &mut Rc::make_mut(sv).fields;
+                    let fs = sv.fields_mut();
                     for (i, name) in code.updates[names as usize].iter().enumerate() {
                         fs.iter_mut().find(|(k, _)| **k == **name).expect("checked field").1 = take(&mut regs[first as usize + i]);
                     }

@@ -172,6 +172,7 @@ src/fmt.rs      the formatter (`worm fmt`)
 src/check.rs    types, generics, effects, exhaustiveness
 src/interp.rs   values (copy-on-write), built-ins and the reference tree-walking interpreter (`--tree`)
 src/vm.rs       the default backend: a compiler to register bytecode and its virtual machine
+src/obj.rs      struct and enum values: counter, name and fields in one allocation (the interpreter's only `unsafe`)
 src/diag.rs     diagnostics: text, JSON, fixes
 src/main.rs     the command line
 SPEC.md         the language reference
@@ -189,9 +190,9 @@ tests/          end-to-end tests, files with expected errors, programs written b
   structs and enums; whatever is public stays global);
 - the `net`, `time` and `rand` effects, and primitives for calls to AI models,
   typed and controlled through effects;
-- more speed: a value is 16 bytes, but an enum value with a payload and a
-  struct still take two allocations each; merging them is the next step,
-  native code the one after;
+- more speed: a value is 16 bytes and a struct or enum value is a single
+  allocation; what is left is a struct keeping its field names beside its
+  fields, and after that native code;
 - known limits, documented in `SPEC.md`: running out of memory stops the whole
   run (R0014), including the remaining tests; an effect variable is not filled
   in inside the parameter type of another callback; taking a list out of a map
