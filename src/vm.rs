@@ -26,6 +26,15 @@ enum Op {
     /// Move a value out, leaving `Unit`: the last use of a variable.
     Take { dst: Reg, src: Reg },
     LoadK { dst: Reg, k: u32 },
+    /// The commonest arithmetic gets instructions of its own (`emit`
+    /// picks them): one dispatch instead of two.
+    AddI { dst: Reg, a: Reg, imm: i16, ta: bool },
+    SubI { dst: Reg, a: Reg, imm: i16, ta: bool },
+    RemI { dst: Reg, a: Reg, imm: i16, ta: bool },
+    Add { dst: Reg, a: Reg, b: Reg, ta: bool, tb: bool },
+    JmpLtINot { a: Reg, imm: i16, ta: bool, to: u32 },
+    /// The back edge of `while`: one step of work, then jump.
+    Loop { to: u32 },
     LoadInt { dst: Reg, v: i32 },
     LoadBool { dst: Reg, v: bool },
     LoadUnit { dst: Reg },
@@ -242,6 +251,14 @@ impl<'a, 'c> Fc<'a, 'c> {
     }
 
     fn emit(&mut self, op: Op) -> usize {
+        let op = match op {
+            Op::BinI { op: BinOp::Add, dst, a, imm, ta } => Op::AddI { dst, a, imm, ta },
+            Op::BinI { op: BinOp::Sub, dst, a, imm, ta } => Op::SubI { dst, a, imm, ta },
+            Op::BinI { op: BinOp::Rem, dst, a, imm, ta } if imm > 0 => Op::RemI { dst, a, imm, ta },
+            Op::Bin { op: BinOp::Add, dst, a, b, ta, tb } => Op::Add { dst, a, b, ta, tb },
+            Op::JmpCmpINot { op: BinOp::Lt, a, imm, ta, to } => Op::JmpLtINot { a, imm, ta, to },
+            op => op,
+        };
         self.code.push(op);
         self.spans.push(self.span);
         self.code.len() - 1
@@ -259,6 +276,7 @@ impl<'a, 'c> Fc<'a, 'c> {
             | Op::JmpIfNot { to, .. }
             | Op::JmpCmpNot { to, .. }
             | Op::JmpCmpINot { to, .. }
+            | Op::JmpLtINot { to, .. }
             | Op::JmpIfNotFn { to, .. }
             | Op::TestInt { to, .. }
             | Op::TestStr { to, .. }
@@ -1067,7 +1085,9 @@ impl<'a, 'c> Fc<'a, 'c> {
                 let exit = self.jump_unless(cond);
                 self.loops.push(Loop { breaks: Vec::new(), head, base: self.top });
                 self.block_to(body, None, true);
-                self.emit(Op::Jmp { to: head });
+                // Back to the condition; the step it costs is counted here.
+                self.span = cond.span;
+                self.emit(Op::Loop { to: head + 1 });
                 self.land(exit);
                 for at in self.loops.pop().unwrap().breaks {
                     self.land(at);
@@ -1682,6 +1702,75 @@ impl<'a> Interp<'a> {
                         regs[dst as usize] = v;
                     }
                 }
+                Op::AddI { dst, a, imm, ta } => {
+                    let sum = match &regs[a as usize] {
+                        Value::Int(x) => x.checked_add(imm as i64),
+                        _ => None,
+                    };
+                    match sum {
+                        Some(n) => put(&mut regs[dst as usize], Value::Int(n)),
+                        None => self.vm_bin_imm(BinOp::Add, regs, dst, a, imm, ta, f.spans[at])?,
+                    }
+                }
+                Op::SubI { dst, a, imm, ta } => {
+                    let diff = match &regs[a as usize] {
+                        Value::Int(x) => x.checked_sub(imm as i64),
+                        _ => None,
+                    };
+                    match diff {
+                        Some(n) => put(&mut regs[dst as usize], Value::Int(n)),
+                        None => self.vm_bin_imm(BinOp::Sub, regs, dst, a, imm, ta, f.spans[at])?,
+                    }
+                }
+                Op::RemI { dst, a, imm, ta } => {
+                    // The divisor is a positive constant: nothing can fail.
+                    let rem = match &regs[a as usize] {
+                        Value::Int(x) => Some(*x % imm as i64),
+                        _ => None,
+                    };
+                    match rem {
+                        Some(n) => put(&mut regs[dst as usize], Value::Int(n)),
+                        None => self.vm_bin_imm(BinOp::Rem, regs, dst, a, imm, ta, f.spans[at])?,
+                    }
+                }
+                Op::Add { dst, a, b, ta, tb } => {
+                    let sum = match (&regs[a as usize], &regs[b as usize]) {
+                        (Value::Int(x), Value::Int(y)) => x.checked_add(*y),
+                        _ => None,
+                    };
+                    match sum {
+                        Some(n) => put(&mut regs[dst as usize], Value::Int(n)),
+                        None => {
+                            let done = match (&regs[a as usize], &regs[b as usize]) {
+                                (Value::Float(x), Value::Float(y)) => {
+                                    let (x, y) = (*x, *y);
+                                    float_into(&mut regs[dst as usize], BinOp::Add, x, y)
+                                }
+                                _ => false,
+                            };
+                            if !done {
+                                let v = self.vm_bin(BinOp::Add, regs, a, b, ta, tb, f.spans[at])?;
+                                regs[dst as usize] = v;
+                            }
+                        }
+                    }
+                }
+                Op::JmpLtINot { a, imm, ta, to } => {
+                    let yes = match &regs[a as usize] {
+                        Value::Int(x) => *x < imm as i64,
+                        _ => {
+                            let l = if ta { take(&mut regs[a as usize]) } else { regs[a as usize].clone() };
+                            self.binop(BinOp::Lt, l, Value::Int(imm as i64), f.spans[at])? == Value::Bool(true)
+                        }
+                    };
+                    if !yes {
+                        pc = to as usize;
+                    }
+                }
+                Op::Loop { to } => {
+                    self.tick(f.spans[at])?;
+                    pc = to as usize;
+                }
                 Op::BinI { op, dst, a, imm, ta } => {
                     let done = match &regs[a as usize] {
                         Value::Int(x) => {
@@ -1914,6 +2003,16 @@ impl<'a> Interp<'a> {
                 op => pc = self.exec_rare(f, regs, op, at, pc)?,
             }
         }
+    }
+
+    /// An operation with a constant on the right, the general way: the
+    /// operand is not a small integer, or the result does not fit.
+    #[cold]
+    #[inline(never)]
+    fn vm_bin_imm(&mut self, op: BinOp, regs: &mut [Value<'a>], dst: Reg, a: Reg, imm: i16, ta: bool, span: Span) -> R<'a, ()> {
+        let l = if ta { take(&mut regs[a as usize]) } else { regs[a as usize].clone() };
+        regs[dst as usize] = self.binop(op, l, Value::Int(imm as i64), span)?;
+        Ok(())
     }
 
     /// The instructions that are not worth keeping in the main loop: it
