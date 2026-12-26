@@ -53,6 +53,29 @@ fn examples_check_test_and_run() {
     }
 }
 
+/// The bytecode VM and the reference tree walker must print the same
+/// things: output, test results, error messages and traces.
+#[test]
+fn both_backends_agree() {
+    let mut files = worm_files("examples");
+    files.extend(worm_files("tests/fixtures"));
+    for dir in ["tests/corpus/tiny", "tests/corpus/tiny2", "tests/corpus/wq", "tests/corpus/sheet", "tests/corpus/orchestrator"] {
+        files.push(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir).join("main.worm"));
+    }
+    assert!(files.len() > 20);
+    for f in files {
+        let p = f.to_str().unwrap();
+        if worm(&["check", p]).0 != 0 {
+            continue; // fixtures with expected compile errors never run
+        }
+        for mode in ["run", "test"] {
+            let vm = worm(&[mode, p, "--all", "--max-steps", "50000000"]);
+            let tree = worm(&[mode, p, "--all", "--max-steps", "50000000", "--tree"]);
+            assert_eq!(vm, tree, "`worm {mode} {p}` differs between the VM and --tree");
+        }
+    }
+}
+
 /// Programs written by AI agents that had only `worm spec` to go on, kept
 /// exactly as first written. They must keep compiling and passing.
 #[test]

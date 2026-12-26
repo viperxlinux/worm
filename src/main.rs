@@ -27,6 +27,7 @@ USAGE:
       --allow fs:DIR      grant `fs`, but only for files under DIR
       --max-steps N       stop with R0012 after N calls and loop iterations (also for `test`)
       --copies            afterwards, list where shared lists/maps were copied (also for `test`)
+      --tree              run on the reference tree-walking interpreter instead of the bytecode VM (also for `test`)
     worm test  <file.worm> [--json] [--all]    run the `test` blocks (--all: also those of imported files)
     worm fmt   <file.worm> [--check]           canonical indentation and blank lines
     worm outline <file.worm>                   signatures, effects and contracts only
@@ -389,6 +390,7 @@ fn real_main() -> i32 {
     let mut json = false;
     let mut all = false;
     let mut copies = false;
+    let mut tree = false;
     let mut check_only = false;
     let mut fs_root: Option<PathBuf> = None;
     const DEFAULT_TEST_STEPS: u64 = 500_000_000;
@@ -402,6 +404,7 @@ fn real_main() -> i32 {
             "--json" => json = true,
             "--all" => all = true,
             "--copies" => copies = true,
+            "--tree" => tree = true,
             "--check" => check_only = true,
             "--max-steps" => match it.next().and_then(|v| v.replace('_', "").parse::<u64>().ok()) {
                 Some(n) => max_steps = n,
@@ -619,7 +622,9 @@ fn real_main() -> i32 {
                 return 1;
             }
             ast::mark_last_uses(&mut l.prog);
+            let code = if tree { None } else { interp::compile(&l.prog) };
             let mut interp = interp::Interp::new(&l.prog, &l.src, prog_args);
+            interp.code = code.as_ref();
             interp.fs_root = fs_root.clone();
             interp.steps_left = max_steps;
             if copies {
@@ -660,7 +665,9 @@ fn real_main() -> i32 {
             // Only the tests of the file that was asked for, not of its imports.
             let root_end = l.root().end;
             ast::mark_last_uses(&mut l.prog);
+            let code = if tree { None } else { interp::compile(&l.prog) };
             let mut interp = interp::Interp::new(&l.prog, &l.src, prog_args);
+            interp.code = code.as_ref();
             if copies {
                 interp::record_copies();
             }

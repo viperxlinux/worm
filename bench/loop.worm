@@ -1,0 +1,9 @@
+fn main() ! io {
+    var total = 0
+    var i = 0
+    while i < 30000000 {
+        total += i % 7
+        i += 1
+    }
+    print(total)
+}

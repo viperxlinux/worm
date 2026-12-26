@@ -1,0 +1,19 @@
+struct Vec2 { x: Float, y: Float }
+struct Body { pos: Vec2, vel: Vec2, mass: Float }
+fn add(a: Vec2, b: Vec2) -> Vec2 { Vec2(x: a.x + b.x, y: a.y + b.y) }
+fn scale(a: Vec2, k: Float) -> Vec2 { Vec2(x: a.x * k, y: a.y * k) }
+fn step(b: Body, dt: Float) -> Body {
+    let acc = scale(b.pos, -1.0)
+    let vel = add(b.vel, scale(acc, dt))
+    Body(..b, pos: add(b.pos, scale(vel, dt)), vel: vel)
+}
+fn main() ! io {
+    var bodies: List[Body] = []
+    for i in range(0, 100) { bodies = push(bodies, Body(pos: Vec2(x: 1.0 + to_float(i), y: 0.0), vel: Vec2(x: 0.0, y: 1.0), mass: 1.0)) }
+    for t in range(0, 3000) {
+        bodies = map(bodies, fn(b) => step(b, 0.001))
+    }
+    var e = 0.0
+    for b in bodies { e += b.pos.x * b.pos.x + b.pos.y * b.pos.y }
+    print(e > 0.0)
+}

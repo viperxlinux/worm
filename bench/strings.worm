@@ -1,0 +1,11 @@
+fn main() ! io {
+    var words: List[Str] = []
+    for i in range(0, 200000) { words = push(words, "w{i % 1000}") }
+    var counts: Map[Str, Int] = Map()
+    for w in words { counts = update(counts, w, 0, fn(c) => c + 1) }
+    var out = ""
+    for k in keys(counts) { out += "{k}={counts[k]};" }
+    var n = 0
+    for c in chars(out) { if c == "=" { n += 1 } }
+    print("{len(out)} {n} {len(split(out, ";"))}")
+}

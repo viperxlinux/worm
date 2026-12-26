@@ -1,0 +1,9 @@
+fn main() ! io {
+    let xs = range(0, 1000000)
+    let ys = map(xs, fn(x) => x * 3 + 1)
+    let zs = filter(ys, fn(y) => y % 2 == 0)
+    let total = fold(zs, 0, fn(a, b) => a + b)
+    var best = 0
+    for z in zs { if z > best { best = z } }
+    print("{total} {best} {len(zs)}")
+}

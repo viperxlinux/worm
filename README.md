@@ -72,7 +72,7 @@ cargo build --release               # no external dependencies
 | `worm outline f.worm` | only types, signatures, effects and contracts — a map of the code for an agent's context |
 | `worm spec` | prints the language reference |
 
-## What the language has now (v0.11)
+## What the language has now (v0.12)
 
 - types: `Int`, `Float`, `Bool`, `Str`, `List[T]`, `Map[K, V]`, `Option[T]`,
   `Result[T, E]`, tuples, structs and enums (generic too), functions as values;
@@ -105,6 +105,13 @@ cargo build --release               # no external dependencies
   on failure;
 - **safe execution of code written by someone else**: `--allow fs:DIR` limits
   files to one directory, `--max-steps N` stops infinite loops;
+- **two backends that must agree**: programs run on a register bytecode VM
+  (1.3x to 5.5x faster than the tree walker it replaced: about 4x on
+  recursive calls and list loops, 5x on arithmetic loops, 1.5x to 2x on the
+  agent-written test suites, and little where built-ins and allocation
+  dominate; see `bench/`), and
+  `--tree` runs the reference tree-walking interpreter; the two are compared
+  on generated programs, output and error text alike;
 - diagnostics with a stable code, position, explanation and fix; `worm fix`
   applies only the fixes marked safe, while guesses (typos) remain suggestions.
 
@@ -146,7 +153,7 @@ from.
 | Side effects | invisible in the signature | declared (`! io, fs`) and checked |
 | Compile errors | text for people | text + JSON + automatic fixes |
 | Language size | large | one page of specification |
-| Speed | native code, very fast | **interpreter**: `fib(30)` in ~0.3 s, 3 million loop iterations in ~0.15 s |
+| Speed | native code, very fast | **bytecode VM**, about the speed of CPython: `fib(30)` in ~0.07 s, 3 million loop iterations in ~0.04 s |
 | Data copies | controlled explicitly (`&`, `&mut`, `clone`) | implicit in the semantics, but removed automatically: the last use of a variable or field moves the value |
 | Ecosystem | huge | none |
 
@@ -163,11 +170,13 @@ src/parser.rs   recursive parser, error recovery
 src/ast.rs      the syntax tree and the liveness analysis (move at last use)
 src/fmt.rs      the formatter (`worm fmt`)
 src/check.rs    types, generics, effects, exhaustiveness
-src/interp.rs   interpreter (copy-on-write values)
+src/interp.rs   values (copy-on-write), built-ins and the reference tree-walking interpreter (`--tree`)
+src/vm.rs       the default backend: a compiler to register bytecode and its virtual machine
 src/diag.rs     diagnostics: text, JSON, fixes
 src/main.rs     the command line
 SPEC.md         the language reference
 examples/       complete programs, with expected output (.out)
+bench/          small benchmarks; `bench/run.sh` times both backends
 tests/          end-to-end tests, files with expected errors, programs written by agents (corpus/)
 ```
 
@@ -180,7 +189,8 @@ tests/          end-to-end tests, files with expected errors, programs written b
   structs and enums; whatever is public stays global);
 - the `net`, `time` and `rand` effects, and primitives for calls to AI models,
   typed and controlled through effects;
-- a compiled backend (bytecode or native code) for speed;
+- more speed: values are 32 bytes wide and enum values take two allocations;
+  shrinking both is the next step, native code the one after;
 - known limits, documented in `SPEC.md`: running out of memory stops the whole
   run (R0014), including the remaining tests; an effect variable is not filled
   in inside the parameter type of another callback; taking a list out of a map

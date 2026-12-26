@@ -1,0 +1,32 @@
+enum Tree { Leaf, Node(Tree, Int, Tree) }
+fn insert(t: Tree, v: Int) -> Tree {
+    match t {
+        Leaf => Node(Leaf, v, Leaf)
+        Node(l, x, r) => if v < x { Node(insert(l, v), x, r) } else { Node(l, x, insert(r, v)) }
+    }
+}
+fn sum(t: Tree) -> Int {
+    match t {
+        Leaf => 0
+        Node(l, x, r) => sum(l) + x + sum(r)
+    }
+}
+fn depth(t: Tree) -> Int {
+    match t {
+        Leaf => 0
+        Node(l, _, r) => {
+            let a = depth(l)
+            let b = depth(r)
+            if a > b { a + 1 } else { b + 1 }
+        }
+    }
+}
+fn main() ! io {
+    var t = Leaf
+    var x = 12345
+    for i in range(0, 200000) {
+        x = (x * 1103515245 + 12345) % 2147483648
+        t = insert(t, x % 1000000)
+    }
+    print("{sum(t)} {depth(t)}")
+}

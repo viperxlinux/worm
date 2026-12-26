@@ -8,6 +8,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::rc::Rc;
 
+#[path = "vm.rs"]
+mod vm;
+pub use vm::{compile, Code};
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
     Bool(bool),
@@ -20,6 +24,8 @@ pub struct Closure<'a> {
     params: &'a [LambdaParam],
     body: &'a Expr,
     env: Vec<(&'a str, Value<'a>)>,
+    /// The compiled body, for a closure made by the bytecode backend.
+    proto: u32,
 }
 
 impl PartialEq for Closure<'_> {
@@ -325,6 +331,11 @@ pub struct Interp<'a> {
     payload_variants: std::collections::HashSet<&'a str>,
     /// Send `print` output to stderr (keeps `worm test --json` output clean).
     pub print_to_stderr: bool,
+    /// The program as bytecode; without it the tree walker runs.
+    pub code: Option<&'a Code<'a>>,
+    /// Register frames of finished calls, kept for reuse.
+    frames: Vec<Vec<Value<'a>>>,
+    path_buf: Vec<Acc<'a>>,
 }
 
 impl<'a> Interp<'a> {
@@ -350,7 +361,7 @@ impl<'a> Interp<'a> {
                 _ => {}
             }
         }
-        Interp { src, fns, consts, structs, env_pool: Vec::new(), payload_variants, depth: 0, stack_floor: 0, steps_left: u64::MAX, fs_root: None, args, print_to_stderr: false }
+        Interp { src, fns, consts, structs, env_pool: Vec::new(), payload_variants, depth: 0, stack_floor: 0, steps_left: u64::MAX, fs_root: None, args, print_to_stderr: false, code: None, frames: Vec::new(), path_buf: Vec::new() }
     }
 
     pub fn run_main(&mut self) -> Result<(), Diag> {
@@ -410,6 +421,34 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Was a step budget set? (Without one the counter starts at the
+    /// largest number and never gets near this.)
+    #[inline]
+    fn limited(&self) -> bool {
+        self.steps_left < u64::MAX / 2
+    }
+
+    /// Call a function value with one argument (no argument list is built
+    /// for a compiled closure).
+    fn call1(&mut self, f: &Value<'a>, x: Value<'a>, span: Span) -> R<'a, Value<'a>> {
+        if let (Value::Closure(c), Some(code)) = (f, self.code) {
+            let mut frame = self.frames.pop().unwrap_or_default();
+            frame.push(x);
+            return self.vm_closure_frame(code, c, frame, span);
+        }
+        self.call_value(f, vec![x], span)
+    }
+
+    fn call2(&mut self, f: &Value<'a>, x: Value<'a>, y: Value<'a>, span: Span) -> R<'a, Value<'a>> {
+        if let (Value::Closure(c), Some(code)) = (f, self.code) {
+            let mut frame = self.frames.pop().unwrap_or_default();
+            frame.push(x);
+            frame.push(y);
+            return self.vm_closure_frame(code, c, frame, span);
+        }
+        self.call_value(f, vec![x, y], span)
+    }
+
     /// One unit of work (a call or a loop iteration) against `--max-steps`.
     #[inline]
     fn tick(&mut self, span: Span) -> R<'a, ()> {
@@ -433,6 +472,9 @@ impl<'a> Interp<'a> {
     pub fn run_test(&mut self, t: &'a TestDecl) -> Result<(), Diag> {
         self.depth = 0;
         self.mark_stack();
+        if let Some(code) = self.code {
+            return self.vm_test(code, t);
+        }
         let mut env = Env::new();
         match self.eval_block(&t.body, &mut env) {
             Ok(_) | Err(Ctrl::Return(_)) => Ok(()),
@@ -464,6 +506,9 @@ impl<'a> Interp<'a> {
     }
 
     fn call_fn(&mut self, f: &'a FnDecl, args: Vec<Value<'a>>, call_span: Span) -> R<'a, Value<'a>> {
+        if let Some(code) = self.code {
+            return self.vm_fn(code, &f.name, args, call_span);
+        }
         self.enter(&f.name, call_span)?;
         // Reuse the allocations of finished calls.
         let mut env = self.env_pool.pop().unwrap_or_else(Env::new);
@@ -552,6 +597,10 @@ impl<'a> Interp<'a> {
 
     fn call_value(&mut self, f: &Value<'a>, args: Vec<Value<'a>>, span: Span) -> R<'a, Value<'a>> {
         match f {
+            Value::Closure(c) if c.proto != vm::NO_PROTO => {
+                let code = self.code.expect("compiled closure");
+                self.vm_closure(code, c, args, span)
+            }
             Value::Closure(c) => {
                 self.enter("", span)?;
                 let mut env = Env { vars: c.env.clone(), marks: Vec::new() };
@@ -571,10 +620,6 @@ impl<'a> Interp<'a> {
             },
             other => unreachable!("calling {other:?}"),
         }
-    }
-
-    fn truthy(&mut self, f: &Value<'a>, args: Vec<Value<'a>>, span: Span) -> R<'a, bool> {
-        Ok(self.call_value(f, args, span)? == Value::Bool(true))
     }
 
     fn eval_block(&mut self, b: &'a Block, env: &mut Env<'a>) -> R<'a, Value<'a>> {
@@ -931,7 +976,7 @@ impl<'a> Interp<'a> {
                         captured.push((n, v.clone()));
                     }
                 }
-                Value::Closure(Rc::new(Closure { params, body, env: captured }))
+                Value::Closure(Rc::new(Closure { params, body, env: captured, proto: vm::NO_PROTO }))
             }
             ExprKind::Ctor(n) if self.payload_variants.contains(n.as_str()) => Value::FnRef(n),
             ExprKind::Ctor(n) => variant(n, vec![]),
@@ -1116,8 +1161,8 @@ impl<'a> Interp<'a> {
             }
         }
         Ok(match (op, l, r) {
-            (BinOp::Eq, a, b) if self.steps_left != u64::MAX => Bool(self.equal(&a, &b, span)?),
-            (BinOp::Ne, a, b) if self.steps_left != u64::MAX => Bool(!self.equal(&a, &b, span)?),
+            (BinOp::Eq, a, b) if self.limited() => Bool(self.equal(&a, &b, span)?),
+            (BinOp::Ne, a, b) if self.limited() => Bool(!self.equal(&a, &b, span)?),
             (BinOp::Eq, a, b) => Bool(a == b),
             (BinOp::Ne, a, b) => Bool(a != b),
             (BinOp::Add, Int(a), Int(b)) => Int(a.checked_add(b).ok_or_else(overflow)?),
@@ -1208,7 +1253,7 @@ impl<'a> Interp<'a> {
 
     /// `n` items of work inside a built-in, against `--max-steps`.
     fn charge(&mut self, n: usize, span: Span) -> R<'a, ()> {
-        if self.steps_left != u64::MAX {
+        if self.limited() {
             let cost = (n / 16) as u64;
             if cost > self.steps_left {
                 self.steps_left = 0;
@@ -1228,7 +1273,7 @@ impl<'a> Interp<'a> {
                 _ => 0,
             }
         }
-        if self.steps_left != u64::MAX {
+        if self.limited() {
             let work = match name {
                 "range" => match (&a[0], &a[1]) {
                     (Value::Int(x), Value::Int(y)) => y.saturating_sub(*x).clamp(0, MAX_ITEMS) as usize,
@@ -1504,7 +1549,7 @@ impl<'a> Interp<'a> {
                 let l = items(&a[0]).clone();
                 let mut out = Vec::with_capacity(l.len());
                 for x in l.iter() {
-                    out.push(self.call_value(&a[1], vec![x.clone()], span)?);
+                    out.push(self.call1(&a[1], x.clone(), span)?);
                 }
                 list_val(out)
             }
@@ -1512,7 +1557,7 @@ impl<'a> Interp<'a> {
                 let l = items(&a[0]).clone();
                 let mut out = Vec::new();
                 for x in l.iter() {
-                    if self.truthy(&a[1], vec![x.clone()], span)? {
+                    if self.call1(&a[1], x.clone(), span)? == Value::Bool(true) {
                         out.push(x.clone());
                     }
                 }
@@ -1522,7 +1567,7 @@ impl<'a> Interp<'a> {
                 let l = items(&a[0]).clone();
                 let mut acc = std::mem::replace(&mut a[1], Value::Unit);
                 for x in l.iter() {
-                    acc = self.call_value(&a[2], vec![acc, x.clone()], span)?;
+                    acc = self.call2(&a[2], acc, x.clone(), span)?;
                 }
                 acc
             }
@@ -1531,7 +1576,7 @@ impl<'a> Interp<'a> {
                 let want = name == "any";
                 let mut out = !want;
                 for x in l.iter() {
-                    if self.truthy(&a[1], vec![x.clone()], span)? == want {
+                    if (self.call1(&a[1], x.clone(), span)? == Value::Bool(true)) == want {
                         out = want;
                         break;
                     }
@@ -1542,7 +1587,7 @@ impl<'a> Interp<'a> {
                 let l = items(&a[0]).clone();
                 let mut out = variant("None", vec![]);
                 for x in l.iter() {
-                    if self.truthy(&a[1], vec![x.clone()], span)? {
+                    if self.call1(&a[1], x.clone(), span)? == Value::Bool(true) {
                         out = variant("Some", vec![x.clone()]);
                         break;
                     }
@@ -1556,7 +1601,7 @@ impl<'a> Interp<'a> {
             "sort_by" => {
                 let v = items(&a[0]).to_vec();
                 let f = a[1].clone();
-                list_val(merge_sort(v, &mut |x, y| self.truthy(&f, vec![x.clone(), y.clone()], span))?)
+                list_val(merge_sort(v, &mut |x, y| self.call2(&f, x.clone(), y.clone(), span).map(|v| v == Value::Bool(true)))?)
             }
             "get" => {
                 let Value::Map(m) = &a[0] else { unreachable!() };
@@ -1588,7 +1633,7 @@ impl<'a> Interp<'a> {
                     let n = map.len();
                     let map = cow(map, n);
                     let cur = map.remove(&k).unwrap_or(default);
-                    let new = self.call_value(&f, vec![cur], span)?;
+                    let new = self.call1(&f, cur, span)?;
                     map.insert(k, new);
                 }
                 m

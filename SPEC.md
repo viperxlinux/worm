@@ -1,4 +1,4 @@
-# Worm language reference (v0.11)
+# Worm language reference (v0.12)
 
 Worm is a small, statically typed language designed to be **written, checked
 and repaired by AI agents**. This file is the whole language. `worm spec`
@@ -19,8 +19,8 @@ Design rules:
 ```
 worm check file.worm [--json]     report every type error at once
 worm fix   file.worm              apply the safe fixes in place, then re-check
-worm run   file.worm [--json] [--allow io,fs:DIR] [--max-steps N] [--copies] [-- args...]
-worm test  file.worm [--json] [--all] [--allow ...] [--max-steps N] [--copies]     run the `test` blocks
+worm run   file.worm [--json] [--allow io,fs:DIR] [--max-steps N] [--copies] [--tree] [-- args...]
+worm test  file.worm [--json] [--all] [--allow ...] [--max-steps N] [--copies] [--tree]     run the `test` blocks
 worm fmt   file.worm [--check]    canonical indentation and blank lines (never changes a line's content)
 worm outline file.worm            signatures, effects, contracts and test names only
 worm spec                         print this reference
@@ -35,6 +35,11 @@ and `test`; on stderr for `run`, whose stdout belongs to the program). Each diag
 effect, `let` to `var`, ...) and is what `worm fix` applies; `"safe": false`
 marks a guess such as a typo correction, which you should confirm yourself.
 Exit code is 0 on success, 1 on errors, 2 on bad usage.
+
+Programs run on a bytecode virtual machine. `--tree` runs the same program on
+the reference tree-walking interpreter instead: slower, and by definition the
+same output, errors and traces (a difference between the two is a bug in
+Worm, not in your program).
 
 `worm outline` is the cheap way to learn an existing program (including its
 imports) before changing it: it prints every type and every function header
