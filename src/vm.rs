@@ -427,8 +427,12 @@ impl<'a, 'c> Fc<'a, 'c> {
                 }
             },
             ExprKind::Ctor(n) => {
-                let n = { let i = self.cx.name(n); self.cx.code.names[i as usize] };
-                let v = if self.cx.payload.contains(n) { Value::FnRef(n) } else { variant(n, vec![]) };
+                let v = if self.cx.payload.contains(n.as_str()) {
+                    Value::FnRef(n)
+                } else {
+                    let i = self.cx.name(n);
+                    variant(self.cx.code.names[i as usize], vec![])
+                };
                 let k = self.cx.konst(v);
                 self.emit(Op::LoadK { dst, k });
             }
@@ -1139,11 +1143,29 @@ impl<'a, 'c> Fc<'a, 'c> {
         let ExprKind::Call { name, args, method, .. } = &e.kind else { unreachable!() };
         let mark = self.top;
         let first = self.top as Reg;
-        for a in args {
-            self.arg(&a.value);
+        // `value.field(args)`: the function stored in a struct field.
+        let by_field = *method
+            && !crate::check::BUILTINS.contains(&name.as_str())
+            && !self.cx.code.fn_ids.contains_key(name.as_str())
+            && self.lookup(name).is_none();
+        for (i, a) in args.iter().enumerate() {
+            let r = self.arg(&a.value);
+            if by_field && i == 0 {
+                // Keep the function only: holding the whole value while
+                // the arguments are computed would make its fields shared.
+                let name = self.cx.name(name);
+                self.span = e.span;
+                self.emit(Op::Field { dst: r, src: r, name, take: true });
+            }
         }
         let n = self.count(args.len());
         self.span = e.span;
+        if by_field {
+            self.emit(Op::CallValue { dst, f: first, first: first + 1, n: n - 1 });
+            self.emit(Op::Clear { from: first, to: first + 1 });
+            self.top = mark;
+            return;
+        }
         // A local variable that holds a function is called first.
         let local = self.lookup(name);
         let mut end = None;
@@ -1437,7 +1459,7 @@ fn take_slot<'r, 'a>(p: &TakePlace<'a>, regs: &'r mut [Value<'a>]) -> Option<&'r
     let mut slot = &mut regs[p.root as usize];
     for (s, i) in p.steps.iter().zip(idx) {
         slot = match (s, slot) {
-            (Step::Field(name), Value::Struct(_, fields)) => Rc::make_mut(fields).iter_mut().find(|(k, _)| **k == **name).map(|(_, v)| v)?,
+            (Step::Field(name), Value::Struct(sv)) => Rc::make_mut(sv).fields.iter_mut().find(|(k, _)| **k == **name).map(|(_, v)| v)?,
             (Step::Index(_), Value::List(items)) => match i {
                 Some(Value::Int(n)) if n >= 0 && (n as usize) < items.len() => {
                     let len = items.len();
@@ -1728,7 +1750,7 @@ impl<'a> Interp<'a> {
                 Op::Field { dst, src, name, take: consume } => {
                     let name = self.code_ref().names[name as usize];
                     let v = match &regs[src as usize] {
-                        Value::Struct(_, fields) => fields[field_pos(fields, name)].1.clone(),
+                        Value::Struct(sv) => sv.fields[field_pos(&sv.fields, name)].1.clone(),
                         other => unreachable!("field of {other:?}"),
                     };
                     if consume {
@@ -1766,8 +1788,8 @@ impl<'a> Interp<'a> {
                     let v = take(&mut regs[src as usize]);
                     let name = self.code_ref().names[name as usize];
                     match &mut regs[root as usize] {
-                        Value::Struct(_, fields) => {
-                            let fs = Rc::make_mut(fields);
+                        Value::Struct(sv) => {
+                            let fs = &mut Rc::make_mut(sv).fields;
                             let i = field_pos(fs, name);
                             fs[i].1 = v;
                         }
@@ -1826,7 +1848,7 @@ impl<'a> Interp<'a> {
                 }
                 Op::TestVariant { src, name, n, to } => {
                     let same = match &regs[src as usize] {
-                        Value::Variant(vn, fields) => fields.len() == n as usize && same_name(vn, self.code_ref().names[name as usize]),
+                        Value::Variant(v) => v.fields.len() == n as usize && same_name(v.name, self.code_ref().names[name as usize]),
                         _ => false,
                     };
                     if !same {
@@ -1835,7 +1857,8 @@ impl<'a> Interp<'a> {
                 }
                 Op::Item { dst, src, i } => {
                     let v = match &regs[src as usize] {
-                        Value::Variant(_, fields) | Value::Tuple(fields) => fields[i as usize].clone(),
+                        Value::Variant(v) => v.fields[i as usize].clone(),
+                        Value::Tuple(fields) => fields[i as usize].clone(),
                         other => unreachable!("item of {other:?}"),
                     };
                     regs[dst as usize] = v;
@@ -1879,7 +1902,7 @@ impl<'a> Interp<'a> {
                 }
                 Op::Try { dst, src, to } => {
                     let ok = match &regs[src as usize] {
-                        Value::Variant(n, fields) if **n == *"Ok" || **n == *"Some" => Some(fields[0].clone()),
+                        Value::Variant(v) if v.name == "Ok" || v.name == "Some" => Some(v.fields[0].clone()),
                         _ => None,
                     };
                     if let Some(v) = ok {
@@ -1901,7 +1924,7 @@ impl<'a> Interp<'a> {
         // The caller fills in where the call was (see `vm_call`).
         let call_span = NO_SPAN;
         match op {
-            Op::Global { dst, name } => regs[dst as usize] = self.global(code.names[name as usize], f.spans[at])?,
+            Op::Global { dst, name } => regs[dst as usize] = self.constant(code.names[name as usize], f.spans[at])?.expect("a constant"),
             Op::Neg { dst, src } => {
                 regs[dst as usize] = match &regs[src as usize] {
                     Value::Int(n) => Value::Int(n.checked_neg().ok_or_else(|| rt("R0002", f.spans[at], "integer overflow in negation"))?),
@@ -1928,7 +1951,7 @@ impl<'a> Interp<'a> {
             Op::CallField { dst, name, first, n } => {
                 let name = code.names[name as usize];
                 let fv = match &regs[first as usize] {
-                    Value::Struct(_, fields) => fields.iter().find(|(k, _)| **k == *name).expect("checked field").1.clone(),
+                    Value::Struct(sv) => sv.fields.iter().find(|(k, _)| **k == *name).expect("checked field").1.clone(),
                     other => unreachable!("field call on {other:?}"),
                 };
                 regs[first as usize] = Value::Unit;
@@ -1952,12 +1975,12 @@ impl<'a> Interp<'a> {
                 let lit = &code.lits[lit as usize];
                 let fields: Vec<(&'a str, Value<'a>)> =
                     lit.fields.iter().zip(&lit.order).map(|(name, ai)| (*name, take(&mut regs[first as usize + *ai as usize]))).collect();
-                regs[dst as usize] = Value::Struct(lit.name, Rc::new(fields));
+                regs[dst as usize] = struct_val(lit.name, fields);
             }
             Op::Update { dst, names, first, base } => {
                 let mut v = take(&mut regs[base as usize]);
-                if let Value::Struct(_, fields) = &mut v {
-                    let fs = Rc::make_mut(fields);
+                if let Value::Struct(sv) = &mut v {
+                    let fs = &mut Rc::make_mut(sv).fields;
                     for (i, name) in code.updates[names as usize].iter().enumerate() {
                         fs.iter_mut().find(|(k, _)| **k == **name).expect("checked field").1 = take(&mut regs[first as usize + i]);
                     }

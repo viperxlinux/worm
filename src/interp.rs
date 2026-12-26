@@ -34,7 +34,7 @@ impl PartialEq for Closure<'_> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Value<'a> {
     Int(i64),
     Float(f64),
@@ -46,11 +46,66 @@ pub enum Value<'a> {
     Tuple(Rc<Vec<Value<'a>>>),
     // Type, field and variant names point into the program text: building a
     // value never allocates for its name.
-    Struct(&'a str, Rc<Vec<(&'a str, Value<'a>)>>),
-    Variant(&'a str, Rc<Vec<Value<'a>>>),
+    Struct(Rc<StructVal<'a>>),
+    Variant(Rc<VariantVal<'a>>),
     Closure(Rc<Closure<'a>>),
     /// A top-level or built-in function used as a value.
-    FnRef(&'a str),
+    FnRef(&'a String),
+}
+
+// Copying a list copies its elements one by one, and most elements are
+// numbers: those are copied without looking at a reference count.
+impl<'a> Clone for Value<'a> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        match self {
+            Value::Int(n) => Value::Int(*n),
+            Value::Float(x) => Value::Float(*x),
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Unit => Value::Unit,
+            shared => shared.share(),
+        }
+    }
+}
+
+impl<'a> Value<'a> {
+    #[inline(never)]
+    fn share(&self) -> Self {
+        match self {
+            Value::Str(r) => Value::Str(r.clone()),
+            Value::List(r) => Value::List(r.clone()),
+            Value::Map(r) => Value::Map(r.clone()),
+            Value::Tuple(r) => Value::Tuple(r.clone()),
+            Value::Struct(r) => Value::Struct(r.clone()),
+            Value::Variant(r) => Value::Variant(r.clone()),
+            Value::Closure(r) => Value::Closure(r.clone()),
+            Value::FnRef(n) => Value::FnRef(n),
+            Value::Int(n) => Value::Int(*n),
+            Value::Float(x) => Value::Float(*x),
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Unit => Value::Unit,
+        }
+    }
+}
+
+// Every variant holds one word, so a value is 16 bytes: a list of a
+// million integers takes 16 MB, and moving a value moves two words.
+const _: () = assert!(std::mem::size_of::<Value>() == 16);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructVal<'a> {
+    pub name: &'a str,
+    pub fields: Vec<(&'a str, Value<'a>)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VariantVal<'a> {
+    pub name: &'a str,
+    pub fields: Vec<Value<'a>>,
+}
+
+fn struct_val<'a>(name: &'a str, fields: Vec<(&'a str, Value<'a>)>) -> Value<'a> {
+    Value::Struct(Rc::new(StructVal { name, fields }))
 }
 
 /// Shortest text that reads back as the same Float; always has a `.` or
@@ -163,7 +218,8 @@ fn write_repr(v: &Value, out: &mut String) {
             }
             out.push(')');
         }
-        Value::Struct(name, fields) => {
+        Value::Struct(sv) => {
+            let (name, fields) = (sv.name, &sv.fields);
             if name.contains(crate::diag::PRIVATE_MARK) {
                 out.push_str(&crate::diag::clean(name));
             } else {
@@ -180,7 +236,8 @@ fn write_repr(v: &Value, out: &mut String) {
             }
             out.push(')');
         }
-        Value::Variant(name, fields) => {
+        Value::Variant(vv) => {
+            let (name, fields) = (vv.name, &vv.fields);
             if name.contains(crate::diag::PRIVATE_MARK) {
                 out.push_str(&crate::diag::clean(name));
             } else {
@@ -206,7 +263,7 @@ fn write_repr(v: &Value, out: &mut String) {
 }
 
 fn variant<'a>(name: &'a str, fields: Vec<Value<'a>>) -> Value<'a> {
-    Value::Variant(name, Rc::new(fields))
+    Value::Variant(Rc::new(VariantVal { name, fields }))
 }
 fn str_val<'a>(s: impl Into<String>) -> Value<'a> {
     Value::Str(Rc::new(s.into()))
@@ -370,12 +427,12 @@ impl<'a> Interp<'a> {
         let out = self.call_fn(f, vec![], f.name_span);
         let _ = std::io::stdout().flush();
         match out {
-            Ok(Value::Variant(name, fields)) if &*name == "Err" => Err(Diag::new(
+            Ok(Value::Variant(v)) if v.name == "Err" => Err(Diag::new(
                 "R0009",
                 f.name_span,
-                format!("`main` returned an error: {}", display(&fields[0])),
+                format!("`main` returned an error: {}", display(&v.fields[0])),
             )
-            .help(display(&fields[0]))),
+            .help(display(&v.fields[0]))),
             Ok(_) => Ok(()),
             Err(Ctrl::Err(d)) => Err(*d),
             Err(_) => unreachable!("control flow escaped main"),
@@ -579,18 +636,24 @@ impl<'a> Interp<'a> {
 
     /// Call a function value (closure or named function).
     /// A name that is not a local variable: a constant or a function.
-    fn global(&mut self, n: &'a str, span: Span) -> R<'a, Value<'a>> {
+    fn global(&mut self, n: &'a String, span: Span) -> R<'a, Value<'a>> {
         if self.consts.is_empty() {
             return Ok(Value::FnRef(n));
         }
+        Ok(self.constant(n, span)?.unwrap_or(Value::FnRef(n)))
+    }
+
+    /// The value of constant `n`, computed at its first use; `None` when
+    /// `n` is not a constant.
+    fn constant(&mut self, n: &'a str, span: Span) -> R<'a, Option<Value<'a>>> {
         match self.consts.get(n) {
-            None => Ok(Value::FnRef(n)),
-            Some(Some(v)) => Ok(v.clone()),
+            None => Ok(None),
+            Some(Some(v)) => Ok(Some(v.clone())),
             Some(None) => {
                 let f = self.fns[n];
                 let v = self.call_fn(f, vec![], span)?;
                 self.consts.insert(n, Some(v.clone()));
-                Ok(v)
+                Ok(Some(v))
             }
         }
     }
@@ -612,7 +675,7 @@ impl<'a> Interp<'a> {
                 self.depth -= 1;
                 r
             }
-            Value::FnRef(name) => match self.fns.get(name).copied() {
+            Value::FnRef(name) => match self.fns.get(name.as_str()).copied() {
                 Some(decl) => self.call_fn(decl, args, span),
                 // A variant constructor used as a function: `map(xs, Leaf)`.
                 None if name.starts_with(|c: char| c.is_ascii_uppercase()) => Ok(variant(name, args)),
@@ -901,9 +964,26 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn eval_call(&mut self, e: &'a Expr, env: &mut Env<'a>) -> R<'a, Value<'a>> {
         let ExprKind::Call { name, args, method, .. } = &e.kind else { unreachable!() };
+                // `value.field(args)`: the function stored in a struct field.
+                let by_field = *method
+                    && !crate::check::BUILTINS.contains(&name.as_str())
+                    && !self.fns.contains_key(name.as_str())
+                    && !matches!(env.get(name), Some(Value::Closure(_) | Value::FnRef(_)));
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.eval_expr(&a.value, env)?);
+                    let mut v = self.eval_expr(&a.value, env)?;
+                    if by_field && vals.is_empty() {
+                        // Keep the function only: holding the whole value
+                        // during the call would make its fields shared.
+                        let Value::Struct(sv) = &v else { unreachable!() };
+                        let f = sv.fields.iter().find(|(k, _)| **k == **name).expect("checked field").1.clone();
+                        v = f;
+                    }
+                    vals.push(v);
+                }
+                if by_field {
+                    let rest = vals.split_off(1);
+                    return self.call_value(&vals[0], rest, e.span);
                 }
                 let local = match env.get(name) {
                     Some(v @ (Value::Closure(_) | Value::FnRef(_))) => Some(v.clone()),
@@ -913,13 +993,6 @@ impl<'a> Interp<'a> {
                     Some(f) => self.call_value(&f, vals, e.span),
                     None => match self.fns.get(name.as_str()).copied() {
                         Some(f) => self.call_fn(f, vals, e.span),
-                        None if *method && !crate::check::BUILTINS.contains(&name.as_str()) => {
-                            // `value.field(args)`: the function stored in a struct field.
-                            let rest = vals.split_off(1);
-                            let Value::Struct(_, fields) = &vals[0] else { unreachable!() };
-                            let f = fields.iter().find(|(k, _)| **k == **name).expect("checked field").1.clone();
-                            self.call_value(&f, rest, e.span)
-                        }
                         None => self.call_builtin(name, vals, e.span),
                     },
                 }
@@ -990,8 +1063,8 @@ impl<'a> Interp<'a> {
                 let mut v = self.eval_expr(base, env)?;
                 for (a, val) in args.iter().zip(vals) {
                     let fname = &a.name.as_ref().expect("checked named").0;
-                    if let Value::Struct(_, fields) = &mut v {
-                        let fs = Rc::make_mut(fields);
+                    if let Value::Struct(sv) = &mut v {
+                        let fs = &mut Rc::make_mut(sv).fields;
                         fs.iter_mut().find(|(k, _)| **k == **fname).expect("checked field").1 = val;
                     }
                 }
@@ -1010,7 +1083,7 @@ impl<'a> Interp<'a> {
                         .into_iter()
                         .map(|(i, v)| (sd.fields[i].0.as_str(), v))
                         .collect();
-                    Value::Struct(name.as_str(), Rc::new(fields))
+                    struct_val(name.as_str(), fields)
                 } else if name == "Map" {
                     Value::Map(Rc::new(BTreeMap::new()))
                 } else {
@@ -1023,8 +1096,8 @@ impl<'a> Interp<'a> {
             }
             ExprKind::Call { .. } => self.eval_call(e, env)?,
             ExprKind::Field(b, name, _) => match self.eval_expr(b, env)? {
-                Value::Struct(_, fields) => {
-                    fields.iter().find(|(k, _)| **k == **name).expect("checked field").1.clone()
+                Value::Struct(sv) => {
+                    sv.fields.iter().find(|(k, _)| **k == **name).expect("checked field").1.clone()
                 }
                 _ => unreachable!(),
             },
@@ -1119,7 +1192,7 @@ impl<'a> Interp<'a> {
                 return Err(rt("R0010", e.span, "no arm of this `match` matched the value".to_string()));
             }
             ExprKind::Try(inner) => match self.eval_expr(inner, env)? {
-                Value::Variant(n, f) if &*n == "Ok" || &*n == "Some" => f[0].clone(),
+                Value::Variant(v) if v.name == "Ok" || v.name == "Some" => v.fields[0].clone(),
                 other => return Err(Ctrl::Return(other)),
             },
             ExprKind::List(items) => {
@@ -1235,8 +1308,9 @@ impl<'a> Interp<'a> {
         }
         match (a, b) {
             (Value::List(x), Value::List(y)) | (Value::Tuple(x), Value::Tuple(y)) => all(self, x, y, span),
-            (Value::Variant(n, x), Value::Variant(m, y)) => Ok(n == m && all(self, x, y, span)?),
-            (Value::Struct(n, x), Value::Struct(m, y)) => {
+            (Value::Variant(x), Value::Variant(y)) => Ok(x.name == y.name && all(self, &x.fields, &y.fields, span)?),
+            (Value::Struct(x), Value::Struct(y)) => {
+                let (n, m, x, y) = (x.name, y.name, &x.fields, &y.fields);
                 if n != m || x.len() != y.len() {
                     return Ok(false);
                 }
@@ -1485,11 +1559,11 @@ impl<'a> Interp<'a> {
             }
             "chars" => strs(s(&a[0]).chars().map(|c| c.to_string()).collect()),
             "unwrap_or" => match &a[0] {
-                Value::Variant(n, f) if &**n == "Some" => f[0].clone(),
+                Value::Variant(v) if v.name == "Some" => v.fields[0].clone(),
                 _ => a[1].clone(),
             },
-            "is_some" | "is_ok" => Value::Bool(matches!(&a[0], Value::Variant(n, _) if &**n == "Some" || &**n == "Ok")),
-            "is_none" | "is_err" => Value::Bool(matches!(&a[0], Value::Variant(n, _) if &**n == "None" || &**n == "Err")),
+            "is_some" | "is_ok" => Value::Bool(matches!(&a[0], Value::Variant(v) if v.name == "Some" || v.name == "Ok")),
+            "is_none" | "is_err" => Value::Bool(matches!(&a[0], Value::Variant(v) if v.name == "None" || v.name == "Err")),
             "panic" => return Err(rt("R0007", span, format!("panic: {}", s(&a[0])))),
             "index_of" => match s(&a[0]).find(s(&a[1])) {
                 // Position counted in characters, like `substr` and `len`.
@@ -1497,7 +1571,7 @@ impl<'a> Interp<'a> {
                 None => variant("None", vec![]),
             },
             "ok" => match &a[0] {
-                Value::Variant(n, f) if &**n == "Ok" => variant("Some", vec![f[0].clone()]),
+                Value::Variant(v) if v.name == "Ok" => variant("Some", vec![v.fields[0].clone()]),
                 _ => variant("None", vec![]),
             },
             "abs" => match &a[0] {
@@ -1705,14 +1779,14 @@ impl<'a> Interp<'a> {
                 None => return Err(rt("R0002", span, format!("{} is not a valid character code", int(&a[0])))),
             },
             "map_err" => match &a[0] {
-                Value::Variant(n, f) if &**n == "Err" => {
-                    let e = self.call_value(&a[1], vec![f[0].clone()], span)?;
+                Value::Variant(v) if v.name == "Err" => {
+                    let e = self.call_value(&a[1], vec![v.fields[0].clone()], span)?;
                     variant("Err", vec![e])
                 }
                 ok => ok.clone(),
             },
             "ok_or" => match &a[0] {
-                Value::Variant(n, f) if &**n == "Some" => variant("Ok", vec![f[0].clone()]),
+                Value::Variant(v) if v.name == "Some" => variant("Ok", vec![v.fields[0].clone()]),
                 _ => variant("Err", vec![a[1].clone()]),
             },
             other => unreachable!("unknown builtin `{other}`"),
@@ -1811,8 +1885,8 @@ fn place_mut<'e, 'a>(e: &Expr, env: &'e mut Env<'a>) -> Option<&'e mut Value<'a>
     match &e.kind {
         ExprKind::Var(n) => env.vars.iter_mut().rev().find(|(name, _)| *name == n.as_str()).map(|(_, v)| v),
         ExprKind::Field(b, name, _) => match place_mut(b, env)? {
-            Value::Struct(_, fields) => {
-                Rc::make_mut(fields).iter_mut().find(|(k, _)| **k == **name).map(|(_, v)| v)
+            Value::Struct(sv) => {
+                Rc::make_mut(sv).fields.iter_mut().find(|(k, _)| **k == **name).map(|(_, v)| v)
             }
             _ => None,
         },
@@ -1855,8 +1929,8 @@ fn place_mut<'e, 'a>(e: &Expr, env: &'e mut Env<'a>) -> Option<&'e mut Value<'a>
 fn get_path<'a>(slot: &Value<'a>, path: &[Acc<'a>]) -> R<'a, Value<'a>> {
     let Some(first) = path.first() else { return Ok(slot.clone()) };
     match (first, slot) {
-        (Acc::Field(name), Value::Struct(_, fields)) => {
-            get_path(&fields.iter().find(|(k, _)| **k == **name).expect("checked field").1, &path[1..])
+        (Acc::Field(name), Value::Struct(sv)) => {
+            get_path(&sv.fields.iter().find(|(k, _)| **k == **name).expect("checked field").1, &path[1..])
         }
         (Acc::Index(Value::Int(i), span), Value::List(items)) => {
             if *i < 0 || *i as usize >= items.len() {
@@ -1878,8 +1952,8 @@ fn set_path<'a>(slot: &mut Value<'a>, path: &[Acc<'a>], val: Value<'a>) -> R<'a,
         return Ok(());
     };
     match (first, slot) {
-        (Acc::Field(name), Value::Struct(_, fields)) => {
-            let fs = Rc::make_mut(fields);
+        (Acc::Field(name), Value::Struct(sv)) => {
+            let fs = &mut Rc::make_mut(sv).fields;
             let f = fs.iter_mut().find(|(k, _)| **k == **name).expect("checked field");
             set_path(&mut f.1, &path[1..], val)
         }
@@ -1921,8 +1995,9 @@ fn match_pat<'a>(p: &'a Pattern, v: &Value<'a>, binds: &mut Vec<(&'a str, Value<
         (PatKind::Tuple(subs), Value::Tuple(fields)) => {
             subs.len() == fields.len() && subs.iter().zip(fields.iter()).all(|(sp, fv)| match_pat(sp, fv, binds))
         }
-        (PatKind::Variant(name, subs), Value::Variant(vn, fields)) => {
-            **name == **vn
+        (PatKind::Variant(name, subs), Value::Variant(vv)) => {
+            let fields = &vv.fields;
+            **name == *vv.name
                 && subs.len() == fields.len()
                 && subs.iter().zip(fields.iter()).all(|(sp, fv)| match_pat(sp, fv, binds))
         }

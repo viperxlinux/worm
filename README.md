@@ -189,8 +189,9 @@ tests/          end-to-end tests, files with expected errors, programs written b
   structs and enums; whatever is public stays global);
 - the `net`, `time` and `rand` effects, and primitives for calls to AI models,
   typed and controlled through effects;
-- more speed: values are 32 bytes wide and enum values take two allocations;
-  shrinking both is the next step, native code the one after;
+- more speed: a value is 16 bytes, but an enum value with a payload and a
+  struct still take two allocations each; merging them is the next step,
+  native code the one after;
 - known limits, documented in `SPEC.md`: running out of memory stops the whole
   run (R0014), including the remaining tests; an effect variable is not filled
   in inside the parameter type of another callback; taking a list out of a map

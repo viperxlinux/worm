@@ -1,0 +1,22 @@
+// expect-test:
+// A function stored in a field is called without keeping the whole value
+// alive: its other fields stay unshared, so nothing is copied.
+struct Bag { items: List[Int], grow: Fn(List[Int]) -> List[Int] }
+
+fn fill(b: Bag) -> Bag {
+    Bag(..b, items: b.grow(b.items))
+}
+
+fn main() ! io {
+    var b = Bag(items: [], grow: fn(v) => push(v, len(v)))
+    for _ in range(0, 5) {
+        b = fill(b)
+    }
+    print(b.items)
+}
+
+test "a field call does not share the value" {
+    var b = Bag(items: [1], grow: fn(v) => push(v, 2))
+    b = fill(b)
+    assert b.items == [1, 2]
+}

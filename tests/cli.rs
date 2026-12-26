@@ -54,7 +54,8 @@ fn examples_check_test_and_run() {
 }
 
 /// The bytecode VM and the reference tree walker must print the same
-/// things: output, test results, error messages and traces.
+/// things: output, test results, error messages, traces and the report of
+/// hidden copies.
 #[test]
 fn both_backends_agree() {
     let mut files = worm_files("examples");
@@ -69,10 +70,25 @@ fn both_backends_agree() {
             continue; // fixtures with expected compile errors never run
         }
         for mode in ["run", "test"] {
-            let vm = worm(&[mode, p, "--all", "--max-steps", "50000000"]);
-            let tree = worm(&[mode, p, "--all", "--max-steps", "50000000", "--tree"]);
+            let vm = worm(&[mode, p, "--all", "--copies", "--max-steps", "50000000"]);
+            let tree = worm(&[mode, p, "--all", "--copies", "--max-steps", "50000000", "--tree"]);
             assert_eq!(vm, tree, "`worm {mode} {p}` differs between the VM and --tree");
         }
+    }
+}
+
+/// Calling a function kept in a field must not keep the whole value alive
+/// during the call: on either backend, nothing is copied.
+#[test]
+fn field_call_copies_nothing() {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/field_call.worm");
+    for extra in [&[][..], &["--tree"][..]] {
+        let mut args = vec!["run", p.to_str().unwrap(), "--copies"];
+        args.extend(extra);
+        let (code, out, err) = worm(&args);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "[0, 1, 2, 3, 4]\n");
+        assert!(err.contains("no shared list or map was copied"), "{extra:?}: {err}");
     }
 }
 
