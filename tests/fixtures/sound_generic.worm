@@ -1,0 +1,48 @@
+// expect: E0101 E0101 E0101 E0102 E0101 E0101 E0101 E0101 E0101 E0101
+// Effects inside the arguments of user generic types must match exactly:
+// the type parameter may sit in a function-parameter position.
+struct Sink[T] { put: Fn(T) -> Int }
+struct Hold { s: Sink[Fn(Int) -> Int ! io] }
+enum Ev[T] { K(Fn(T) -> Int), V(T) }
+
+fn loud(x: Int) -> Int ! io {
+    print("ESCAPE {x}")
+    x
+}
+fn takes_pure(f: Fn(Int) -> Int) -> Int { f(1) }
+fn takes_loud(f: Fn(Int) -> Int ! io) -> Int { 0 }
+fn use_sink[T](v: T, s: Sink[T]) -> Int { s.put(v) }
+fn direct(s: Sink[Fn(Int) -> Int ! io]) -> Int { s.put(loud) }
+fn sp() -> Sink[Fn(Int) -> Int] { Sink(put: takes_pure) }
+fn sl() -> Sink[Fn(Int) -> Int ! io] { Sink(put: takes_loud) }
+fn pick[T](a: T, b: T) -> T { b }
+fn runk[T](e: Ev[T], v: T) -> Int {
+    match e {
+        K(f) => f(v)
+        V(_) => 0
+    }
+}
+
+fn e1() -> Int { use_sink(loud, sp()) }
+fn e2() -> Int { direct(sp()) }
+fn e3() -> Int {
+    var acc = [sl()]
+    acc = push(acc, sp())
+    acc[1].put(loud)
+}
+fn e4(x: Int) -> Int { runk(if x > 0 { K(takes_pure) } else { V(loud) }, loud) }
+fn e5() -> Int {
+    let both = [sl(), sp()]
+    both[1].put(loud)
+}
+fn e6() -> Int { pick(sl(), sp()).put(loud) }
+fn e7() -> Sink[Fn(Int) -> Int ! io] { sp() }
+fn e8() -> Hold { Hold(s: sp()) }
+fn e9() -> Int {
+    let s: Sink[Fn(Int) -> Int ! io] = Sink(put: takes_pure)
+    s.put(loud)
+}
+fn e10() -> Int {
+    let f: Fn(Sink[Fn(Int) -> Int]) -> Int = direct
+    f(sp())
+}

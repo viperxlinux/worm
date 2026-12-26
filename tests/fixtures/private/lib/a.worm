@@ -1,0 +1,19 @@
+/// internal state
+private struct Wave { n: Int, tag: Str }
+private enum Mode { Plain, Quoted(Int) }
+private enum Int2 { Some2 }
+
+fn make(n: Int) -> Str {
+    let w = Wave(n: n, tag: "a")
+    let m = if n > 0 { Quoted(n) } else { Plain }
+    let d = match m {
+        Plain => "plain"
+        Quoted(k) => "q{k} {Wave(..w, n: 2)} {Plain}"
+    }
+    "{w} {m} {d}"
+}
+
+test "private types work inside their file" {
+    assert make(1) == "Wave(n: 1, tag: \"a\") Quoted(1) q1 Wave(n: 2, tag: \"a\") Plain"
+    assert Wave(n: 1, tag: "") != Wave(n: 2, tag: "")
+}

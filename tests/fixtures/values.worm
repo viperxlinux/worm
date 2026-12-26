@@ -1,0 +1,140 @@
+// expect-test:
+struct Task { id: Int, title: Str, done: Bool }
+struct Bag { items: List[Int], label: Str }
+struct Handler { name: Str, run: Fn(Int) -> Int }
+
+fn add(xs: List[Int], x: Int) -> List[Int] { push(xs, x) }
+
+fn grow(b: Bag, n: Int) -> Bag {
+    var out = b
+    for j in range(0, n) {
+        out.items = push(out.items, j)
+    }
+    out
+}
+
+fn through_function(n: Int) -> List[Int] {
+    var xs: List[Int] = []
+    for j in range(0, n) {
+        xs = add(xs, j)
+    }
+    xs
+}
+
+fn adder(k: Int) -> Fn(Int) -> Int { fn(x) => x + k }
+
+fn make_logger() -> (Fn(Str) -> Unit ! io) {
+    fn(s) => print(s)
+}
+
+fn tail_keeps_argument(xs: List[Int]) -> Int {
+    let ys = push(xs, 1)
+    len(ys) + len(xs)
+}
+
+test "struct update keeps the other fields" {
+    let t = Task(id: 1, title: "write", done: false)
+    let d = Task(..t, done: true)
+    assert d == Task(id: 1, title: "write", done: true)
+    assert t.done == false
+}
+
+test "field and function pushes are not quadratic" {
+    let b = grow(Bag(items: [], label: "x"), 60000)
+    assert len(b.items) == 60000
+    assert b.label == "x"
+    assert len(through_function(60000)) == 60000
+}
+
+test "moves never leak into later reads" {
+    assert tail_keeps_argument([1, 2]) == 5
+    var b = Bag(items: [1], label: "l")
+    let before = b
+    b.items = push(b.items, 2)
+    assert before.items == [1]
+    assert b.items == [1, 2]
+}
+
+test "any expression that yields a function can be called" {
+    assert adder(2)(3) == 5
+    let fs = [adder(1), adder(10)]
+    assert fs[1](5) == 15
+    let h = Handler(name: "double", run: fn(x) => x * 2)
+    assert h.run(21) == 42
+}
+
+test "building an effectful lambda is pure" {
+    let _ = make_logger()
+    assert true
+}
+
+test "numbers and text formatting" {
+    assert str(1.0) == "1.0"
+    assert str(100000000000000000000000.0) == "1e23"
+    assert 2.5e3 == 2500.0
+    assert 1e3 == 1000.0
+    assert fmt_float(3.14159, 2) == "3.14"
+    assert pad_left("7", 3, "0") == "007"
+    assert pad_right("ab", 4, ".") == "ab.."
+    assert abs(-2.5) == 2.5
+    assert abs(-3) == 3
+    assert "\u{41}\u{e9}" == "Aé"
+    let small = -9223372036854775808
+    assert small % -1 == 0
+}
+
+fn half(n: Int) -> Int
+    requires n % 2 == 0
+{ n / 2 }
+
+test "contracts can be tested" fails R0004 {
+    let _ = half(3)
+}
+
+test "unit pattern and one-tuples" {
+    let u = Some(())
+    let text = match u {
+        Some(()) => "unit"
+        None => "none"
+    }
+    assert text == "unit"
+}
+
+fn sign(n: Int) -> Str {
+    match n {
+        0 => "zero"
+        x if x < 0 => "negative"
+        _ => "positive"
+    }
+}
+
+fn first_big(xs: List[Int]) -> Option[Int] {
+    match first(xs) {
+        Some(x) if x > 10 => Some(x)
+        Some(_) => None
+        None => None
+    }
+}
+
+test "match guards" {
+    assert [sign(0), sign(-4), sign(9)] == ["zero", "negative", "positive"]
+    assert first_big([50]) == Some(50)
+    assert first_big([5]) == None
+}
+
+test "raw strings, index_of and assignment arms" {
+    let j = `{"tool": "add", "args": [1, 2]}`
+    assert len(j) == 31
+    assert j == "\{\"tool\": \"add\", \"args\": [1, 2]\}"
+    assert index_of(j, "add") == Some(10)
+    assert index_of("héllo", "l") == Some(2)
+    assert index_of(j, "zzz") == None
+    var total = 0
+    for o in [Some(2), None, Some(5)] {
+        match o {
+            Some(d) => total += d
+            None => total = total * 10
+        }
+    }
+    assert total == 25
+}

@@ -1,0 +1,225 @@
+// A generic binary heap. `before(a, b)` says that `a` must leave the heap
+// before `b`; with `fn(a, b) => a < b` the heap is a min-heap.
+
+struct Heap[T] { items: List[T], before: Fn(T, T) -> Bool }
+
+fn heap_new[T](before: Fn(T, T) -> Bool) -> Heap[T] {
+    Heap(items: [], before: before)
+}
+
+fn heap_size[T](h: Heap[T]) -> Int {
+    len(h.items)
+}
+
+// The element that `heap_pop` would remove.
+fn heap_peek[T](h: Heap[T]) -> Option[T] {
+    first(h.items)
+}
+
+fn heap_push[T](h: Heap[T], x: T) -> Heap[T]
+    ensures heap_size(result) == heap_size(h) + 1
+{
+    let items = push(h.items, x)
+    Heap(..h, items: sift_up(items, h.before, len(items) - 1))
+}
+
+// The heap without its first element.
+fn heap_pop[T](h: Heap[T]) -> Heap[T]
+    requires heap_size(h) > 0
+    ensures heap_size(result) == heap_size(h) - 1
+{
+    let n = len(h.items)
+    let moved = h.items[n - 1]
+    var items = pop(h.items)
+    if n > 1 {
+        items[0] = moved
+        items = sift_down(items, h.before, 0)
+    }
+    Heap(..h, items: items)
+}
+
+// Peek and pop in one step; `None` when the heap is empty.
+fn heap_take[T](h: Heap[T]) -> Option[(T, Heap[T])] {
+    match heap_peek(h) {
+        Some(x) => Some((x, heap_pop(h)))
+        None => None
+    }
+}
+
+fn heap_from_list[T](xs: List[T], before: Fn(T, T) -> Bool) -> Heap[T]
+    ensures heap_size(result) == len(xs)
+{
+    var h = heap_new(before)
+    for x in xs {
+        h = heap_push(h, x)
+    }
+    h
+}
+
+// Every element, in the order `heap_pop` would deliver them.
+fn heap_drain[T](h: Heap[T]) -> List[T]
+    ensures len(result) == heap_size(h)
+{
+    var rest = h
+    var out: List[T] = []
+    while heap_size(rest) > 0 {
+        out = push(out, rest.items[0])
+        rest = heap_pop(rest)
+    }
+    out
+}
+
+fn heap_sort[T](xs: List[T], before: Fn(T, T) -> Bool) -> List[T]
+    ensures len(result) == len(xs)
+{
+    heap_drain(heap_from_list(xs, before))
+}
+
+// The heap property: no child must leave before its parent.
+fn heap_is_valid[T](h: Heap[T]) -> Bool {
+    for i in range(1, len(h.items)) {
+        if h.before(h.items[i], h.items[(i - 1) / 2]) {
+            return false
+        }
+    }
+    true
+}
+
+// The swaps are written out in both loops: a `swap(xs, i, j)` helper would
+// copy the whole list on every call.
+private fn sift_up[T](items: List[T], before: Fn(T, T) -> Bool, start: Int) -> List[T] {
+    var xs = items
+    var i = start
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !before(xs[i], xs[parent]) {
+            break
+        }
+        let tmp = xs[i]
+        xs[i] = xs[parent]
+        xs[parent] = tmp
+        i = parent
+    }
+    xs
+}
+
+private fn sift_down[T](items: List[T], before: Fn(T, T) -> Bool, start: Int) -> List[T] {
+    var xs = items
+    let n = len(xs)
+    var i = start
+    while true {
+        let left = 2 * i + 1
+        let right = left + 1
+        var best = i
+        if left < n && before(xs[left], xs[best]) {
+            best = left
+        }
+        if right < n && before(xs[right], xs[best]) {
+            best = right
+        }
+        if best == i {
+            break
+        }
+        let tmp = xs[i]
+        xs[i] = xs[best]
+        xs[best] = tmp
+        i = best
+    }
+    xs
+}
+
+private fn int_less(a: Int, b: Int) -> Bool {
+    a < b
+}
+
+// A small linear congruential generator (the classic 31-bit one).
+private fn lcg_next(x: Int) -> Int {
+    (x * 1103515245 + 12345) % 2147483648
+}
+
+private fn lcg_list(seed: Int, count: Int) -> List[Int] {
+    var x = seed
+    var out: List[Int] = []
+    for _ in range(0, count) {
+        x = lcg_next(x)
+        out = push(out, x % 1000)
+    }
+    out
+}
+
+struct Ticket { rank: Int, label: Str }
+
+test "new heap is empty" {
+    let h = heap_new(int_less)
+    assert heap_size(h) == 0
+    assert heap_peek(h) == None
+    assert is_none(heap_take(h))
+}
+
+test "push then peek gives the smallest" {
+    var h = heap_new(int_less)
+    for x in [5, 3, 8, 1, 9, 2] {
+        h = heap_push(h, x)
+        assert heap_is_valid(h)
+    }
+    assert heap_size(h) == 6
+    assert heap_peek(h) == Some(1)
+}
+
+test "pop delivers in ascending order" {
+    let h = heap_from_list([5, 3, 8, 1, 9, 2], int_less)
+    assert heap_drain(h) == [1, 2, 3, 5, 8, 9]
+}
+
+test "comparison function decides: max-heap" {
+    let h = heap_from_list([5, 3, 8, 1, 9, 2], fn(a, b) => a > b)
+    assert heap_peek(h) == Some(9)
+    assert heap_drain(h) == [9, 8, 5, 3, 2, 1]
+}
+
+test "heap-sort of 200 LCG numbers equals sort" {
+    let xs = lcg_list(42, 200)
+    assert len(xs) == 200
+    assert heap_sort(xs, int_less) == sort(xs)
+    assert heap_sort(xs, fn(a, b) => a > b) == reverse(sort(xs))
+}
+
+test "heap stays valid through mixed pushes and pops" {
+    var h = heap_new(int_less)
+    var x = 7
+    for i in range(0, 300) {
+        x = lcg_next(x)
+        if i % 3 == 2 && heap_size(h) > 0 {
+            h = heap_pop(h)
+        } else {
+            h = heap_push(h, x % 50)
+        }
+        assert heap_is_valid(h)
+    }
+    let rest = heap_drain(h)
+    assert rest == sort(rest)
+}
+
+test "duplicates are all kept" {
+    assert heap_sort([2, 1, 2, 1, 2], int_less) == [1, 1, 2, 2, 2]
+}
+
+test "heap of structs ordered by a field" {
+    let tickets = [Ticket(rank: 3, label: "c"), Ticket(rank: 1, label: "a"), Ticket(rank: 2, label: "b")]
+    let sorted = heap_sort(tickets, fn(a, b) => a.rank < b.rank)
+    assert map(sorted, fn(t) => t.label) == ["a", "b", "c"]
+}
+
+test "heap_take returns the element and the rest" {
+    match heap_take(heap_from_list(["pear", "apple"], fn(a, b) => a < b)) {
+        Some((x, rest)) => {
+            assert x == "apple"
+            assert heap_drain(rest) == ["pear"]
+        }
+        None => panic("heap was not empty")
+    }
+}
+
+test "pop on an empty heap breaks its contract" fails R0004 {
+    let _ = heap_pop(heap_new(int_less))
+}

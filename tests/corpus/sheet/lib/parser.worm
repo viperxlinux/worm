@@ -1,0 +1,337 @@
+// Formula parser: tokens -> Expr.
+//
+//   comparison := sum [ ("=" | "<>" | "<" | "<=" | ">" | ">=") sum ]
+//   sum        := product { ("+" | "-") product }
+//   product    := unary { ("*" | "/") unary }
+//   unary      := ("-" | "+") unary | primary
+//   primary    := number | text | "(" comparison ")" | NAME "(" args ")"
+//               | cell [ ":" cell ] | TRUE | FALSE | NAME
+
+import "cell.worm"
+import "lexer.worm"
+
+enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    CmpEq
+    CmpNe
+    CmpLt
+    CmpLe
+    CmpGt
+    CmpGe
+}
+
+enum Expr {
+    Number(Float)
+    Text(Str)
+    Truth(Bool)
+    Ref(Int)
+    // Top-left and bottom-right cell keys, already put in that order.
+    RangeRef(Int, Int)
+    // A reference to a cell outside the sheet, such as `A0`: evaluates to #REF!.
+    BadRef
+    // A word that is neither a cell nor a call: evaluates to #NAME?.
+    Name(Str)
+    Neg(Expr)
+    Binary(BinOp, Expr, Expr)
+    Call(Str, List[Expr])
+}
+
+// Parses a whole cell formula, including its leading `=`.
+fn parse_formula(text: Str) -> Result[Expr, ParseError] {
+    let toks = tokenize(text)?
+    if toks[0].tok != TOp("=") {
+        return Err(ParseError(pos: 0, reason: "a formula starts with `=`"))
+    }
+    parse_all(toks, 1)
+}
+
+// Parses an expression without the leading `=`.
+fn parse_expression(text: Str) -> Result[Expr, ParseError] {
+    parse_all(tokenize(text)?, 0)
+}
+
+// The expression in fully parenthesised form, e.g. `(1 + (2 * A1))`.
+fn show_expr(e: Expr) -> Str {
+    match e {
+        Number(n) => str(n)
+        Text(s) => "\"{s}\""
+        Truth(b) => if b { "TRUE" } else { "FALSE" }
+        Ref(key) => cell_name(key)
+        RangeRef(a, b) => "{cell_name(a)}:{cell_name(b)}"
+        BadRef => "#REF!"
+        Name(name) => name
+        Neg(inner) => "(-{show_expr(inner)})"
+        Binary(op, l, r) => "({show_expr(l)} {op_text(op)} {show_expr(r)})"
+        Call(name, call_args) => "{name}({join(map(call_args, show_expr), ", ")})"
+    }
+}
+
+// Every cell the expression reads, ranges expanded; may contain duplicates.
+fn references(e: Expr) -> List[Int] {
+    match e {
+        Ref(key) => [key]
+        RangeRef(a, b) => range_keys(a, b)
+        Neg(inner) => references(inner)
+        Binary(_, l, r) => concat(references(l), references(r))
+        Call(_, call_args) => fold(call_args, [], fn(acc: List[Int], arg) => concat(acc, references(arg)))
+        _ => []
+    }
+}
+
+private fn op_text(op: BinOp) -> Str {
+    match op {
+        Add => "+"
+        Sub => "-"
+        Mul => "*"
+        Div => "/"
+        CmpEq => "="
+        CmpNe => "<>"
+        CmpLt => "<"
+        CmpLe => "<="
+        CmpGt => ">"
+        CmpGe => ">="
+    }
+}
+
+private fn fail[T](tok: Token, reason: Str) -> Result[T, ParseError] {
+    Err(ParseError(pos: tok.pos, reason: reason))
+}
+
+private fn parse_all(toks: List[Token], start: Int) -> Result[Expr, ParseError]
+    requires start >= 0 && start < len(toks)
+{
+    let (e, next) = parse_comparison(toks, start)?
+    if toks[next].tok != TEnd {
+        return fail(toks[next], "unexpected {describe_tok(toks[next].tok)}")
+    }
+    Ok(e)
+}
+
+private fn comparison_op(tok: Tok) -> Option[BinOp] {
+    match tok {
+        TOp("=") => Some(CmpEq)
+        TOp("<>") => Some(CmpNe)
+        TOp("<") => Some(CmpLt)
+        TOp("<=") => Some(CmpLe)
+        TOp(">") => Some(CmpGt)
+        TOp(">=") => Some(CmpGe)
+        _ => None
+    }
+}
+
+private fn sum_op(tok: Tok) -> Option[BinOp] {
+    match tok {
+        TOp("+") => Some(Add)
+        TOp("-") => Some(Sub)
+        _ => None
+    }
+}
+
+private fn product_op(tok: Tok) -> Option[BinOp] {
+    match tok {
+        TOp("*") => Some(Mul)
+        TOp("/") => Some(Div)
+        _ => None
+    }
+}
+
+private fn parse_comparison(toks: List[Token], i: Int) -> Result[(Expr, Int), ParseError] {
+    let (left, next) = parse_sum(toks, i)?
+    match comparison_op(toks[next].tok) {
+        Some(op) => {
+            let (right, after) = parse_sum(toks, next + 1)?
+            Ok((Binary(op, left, right), after))
+        }
+        None => Ok((left, next))
+    }
+}
+
+private fn parse_sum(toks: List[Token], i: Int) -> Result[(Expr, Int), ParseError] {
+    let (first_term, start) = parse_product(toks, i)?
+    var left = first_term
+    var next = start
+    while true {
+        match sum_op(toks[next].tok) {
+            Some(op) => {
+                let (right, after) = parse_product(toks, next + 1)?
+                left = Binary(op, left, right)
+                next = after
+            }
+            None => break
+        }
+    }
+    Ok((left, next))
+}
+
+private fn parse_product(toks: List[Token], i: Int) -> Result[(Expr, Int), ParseError] {
+    let (first_factor, start) = parse_unary(toks, i)?
+    var left = first_factor
+    var next = start
+    while true {
+        match product_op(toks[next].tok) {
+            Some(op) => {
+                let (right, after) = parse_unary(toks, next + 1)?
+                left = Binary(op, left, right)
+                next = after
+            }
+            None => break
+        }
+    }
+    Ok((left, next))
+}
+
+private fn parse_unary(toks: List[Token], i: Int) -> Result[(Expr, Int), ParseError] {
+    match toks[i].tok {
+        TOp("-") => {
+            let (inner, next) = parse_unary(toks, i + 1)?
+            Ok((Neg(inner), next))
+        }
+        TOp("+") => parse_unary(toks, i + 1)
+        _ => parse_primary(toks, i)
+    }
+}
+
+private fn parse_primary(toks: List[Token], i: Int) -> Result[(Expr, Int), ParseError] {
+    match toks[i].tok {
+        TNum(n) => Ok((Number(n), i + 1))
+        TText(s) => Ok((Text(s), i + 1))
+        TOpen => {
+            let (inner, next) = parse_comparison(toks, i + 1)?
+            if toks[next].tok != TClose { return fail(toks[next], "expected `)`") }
+            Ok((inner, next + 1))
+        }
+        TName(name) => parse_name(toks, i, name)
+        TEnd => fail(toks[i], "formula ends where a value is expected")
+        other => fail(toks[i], "expected a value, found {describe_tok(other)}")
+    }
+}
+
+// A word: a call `NAME(...)`, a cell, a range, TRUE/FALSE or an unknown name.
+private fn parse_name(toks: List[Token], i: Int, name: Str) -> Result[(Expr, Int), ParseError] {
+    if toks[i + 1].tok == TOpen { return parse_call(toks, i + 2, upper(name)) }
+    if toks[i + 1].tok == TColon { return parse_range(toks, i, name) }
+    match parse_cell_name(name) {
+        IsCell(key) => Ok((Ref(key), i + 1))
+        OutOfSheet => Ok((BadRef, i + 1))
+        NotACell => Ok((word(name), i + 1))
+    }
+}
+
+private fn word(name: Str) -> Expr {
+    match upper(name) {
+        "TRUE" => Truth(true)
+        "FALSE" => Truth(false)
+        _ => Name(name)
+    }
+}
+
+// `from` is the word at `i`, followed by `:`; the other corner must follow.
+private fn parse_range(toks: List[Token], i: Int, from: Str) -> Result[(Expr, Int), ParseError] {
+    match (parse_cell_name(from), toks[i + 2].tok) {
+        (NotACell, _) => fail(toks[i], "`{from}` is not a cell, so it cannot start a range")
+        (corner, TName(to)) => match (corner, parse_cell_name(to)) {
+            (_, NotACell) => fail(toks[i + 2], "`{to}` is not a cell, so it cannot end a range")
+            (IsCell(a), IsCell(b)) => Ok((ordered_range(a, b), i + 3))
+            (_, _) => Ok((BadRef, i + 3))
+        }
+        (_, _) => fail(toks[i + 2], "expected a cell after `:`")
+    }
+}
+
+private fn ordered_range(a: Int, b: Int) -> Expr {
+    let top_left = cell_key(min(key_col(a), key_col(b)), min(key_row(a), key_row(b)))
+    let bottom_right = cell_key(max(key_col(a), key_col(b)), max(key_row(a), key_row(b)))
+    RangeRef(top_left, bottom_right)
+}
+
+// The arguments of a call, starting just after its `(`.
+private fn parse_call(toks: List[Token], i: Int, name: Str) -> Result[(Expr, Int), ParseError] {
+    if toks[i].tok == TClose { return Ok((Call(name, []), i + 1)) }
+    var call_args: List[Expr] = []
+    var next = i
+    while true {
+        let (arg, after) = parse_comparison(toks, next)?
+        call_args = push(call_args, arg)
+        match toks[after].tok {
+            TComma => next = after + 1
+            TClose => return Ok((Call(name, call_args), after + 1))
+            _ => return fail(toks[after], "expected `,` or `)` in the arguments of {name}")
+        }
+    }
+}
+
+private fn shown(text: Str) -> Str {
+    match parse_formula(text) {
+        Ok(e) => show_expr(e)
+        Err(e) => "error at {e.pos}: {e.reason}"
+    }
+}
+
+test "parser: multiplication binds tighter than addition" {
+    assert shown("=1+2*3") == "(1.0 + (2.0 * 3.0))"
+    assert shown("=1*2+3") == "((1.0 * 2.0) + 3.0)"
+    assert shown("=8/4/2") == "((8.0 / 4.0) / 2.0)"
+    assert shown("=8-4-2") == "((8.0 - 4.0) - 2.0)"
+}
+
+test "parser: parentheses override precedence" {
+    assert shown("=(1+2)*3") == "((1.0 + 2.0) * 3.0)"
+    assert shown("=((A1))") == "A1"
+}
+
+test "parser: unary minus binds tighter than any binary operator" {
+    assert shown("=-2*3") == "((-2.0) * 3.0)"
+    assert shown("=1--2") == "(1.0 - (-2.0))"
+    assert shown("=-(1+2)") == "(-(1.0 + 2.0))"
+    assert shown("=+5") == "5.0"
+}
+
+test "parser: comparison is the loosest operator" {
+    assert shown("=1+2<3*4") == "((1.0 + 2.0) < (3.0 * 4.0))"
+    assert shown("=A1<>B1") == "(A1 <> B1)"
+    assert shown("=A1>=2") == "(A1 >= 2.0)"
+    assert shown("=1=1") == "(1.0 = 1.0)"
+}
+
+test "parser: structural AST" {
+    assert parse_formula("=A1+2") == Ok(Binary(Add, Ref(cell_key(0, 0)), Number(2.0)))
+    assert parse_expression("\"hi\"") == Ok(Text("hi"))
+    assert parse_expression("true") == Ok(Truth(true))
+}
+
+test "parser: cells, absolute markers and ranges" {
+    assert shown("=$B$2+c3") == "(B2 + C3)"
+    assert shown("=SUM(A1:B3)") == "SUM(A1:B3)"
+    assert shown("=SUM(B3:A1)") == "SUM(A1:B3)"
+    assert shown("=sum($A$1:$A$9, 4)") == "SUM(A1:A9, 4.0)"
+    assert shown("=A0+1") == "(#REF! + 1.0)"
+    assert shown("=SUM(A1:A0)") == "SUM(#REF!)"
+    assert shown("=total*2") == "(total * 2.0)"
+}
+
+test "parser: calls" {
+    assert shown("=IF(A1>0, \"pos\", \"neg\")") == "IF((A1 > 0.0), \"pos\", \"neg\")"
+    assert shown("=ROUND(AVG(A1:A3)/3, 2)") == "ROUND((AVG(A1:A3) / 3.0), 2.0)"
+    assert shown("=NOW()") == "NOW()"
+}
+
+test "parser: errors have a position and a reason" {
+    assert parse_formula("=1+") == Err(ParseError(pos: 3, reason: "formula ends where a value is expected"))
+    assert parse_formula("=(1+2") == Err(ParseError(pos: 5, reason: "expected `)`"))
+    assert parse_formula("=1 2") == Err(ParseError(pos: 3, reason: "unexpected number 2.0"))
+    assert parse_formula("=*3") == Err(ParseError(pos: 1, reason: "expected a value, found `*`"))
+    assert parse_formula("=SUM(1;2)") == Err(ParseError(pos: 6, reason: "unexpected character `;`"))
+    assert parse_formula("=SUM(1 2)") == Err(ParseError(pos: 7, reason: "expected `,` or `)` in the arguments of SUM"))
+    assert parse_formula("=A1:") == Err(ParseError(pos: 4, reason: "expected a cell after `:`"))
+    assert parse_formula("=x:B2") == Err(ParseError(pos: 1, reason: "`x` is not a cell, so it cannot start a range"))
+    assert parse_formula("1+2") == Err(ParseError(pos: 0, reason: "a formula starts with `=`"))
+    assert parse_formula("=1<2<3") == Err(ParseError(pos: 4, reason: "unexpected `<`"))
+}
+
+test "parser: references lists every cell read" {
+    let e = unwrap_or(ok(parse_formula("=A1+SUM(A1:B2)-IF(C1, 1, D4)")), BadRef)
+    assert map(references(e), cell_name) == ["A1", "A1", "B1", "A2", "B2", "C1", "D4"]
+}

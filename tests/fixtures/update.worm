@@ -1,0 +1,39 @@
+// expect-test:
+struct Ix { by: Map[Str, List[Int]], n: Int }
+fn note(ix: Ix, k: Str, v: Int) -> Ix { Ix(..ix, by: update(ix.by, k, [], fn(xs) => push(xs, v)), n: ix.n + 1) }
+
+test "update changes or creates an entry" {
+    var m: Map[Str, Int] = Map()
+    for w in split("a b a c a", " ") {
+        m = update(m, w, 0, fn(n) => n + 1)
+    }
+    assert entries(m) == [("a", 3), ("b", 1), ("c", 1)]
+    let keep = m
+    m = update(m, "a", 0, fn(n) => n * 10)
+    assert keep["a"] == 3 && m["a"] == 30
+    var ix = Ix(by: Map(), n: 0)
+    for i in range(0, 200000) {
+        ix = note(ix, if i % 2 == 0 { "even" } else { "odd" }, i)
+    }
+    assert len(ix.by["even"]) == 100000 && ix.n == 200000
+}
+test "an error inside update stops the test" fails R0001 {
+    var m: Map[Int, Int] = Map()
+    m = update(m, 1, 0, fn(n) => 10 / n)
+}
+test "update can use effects only where allowed" ! io {
+    var m: Map[Int, Int] = Map()
+    m = update(m, 1, 0, fn(n) => {
+        print("seen {n}")
+        n + 1
+    })
+    assert m[1] == 1
+}
+test "small text helpers" {
+    assert trim_start("  a ") == "a " && trim_end("  a ") == "  a"
+    assert repeat("ab", 3) == "ababab" && repeat("x", 0) == "" && repeat("x", -2) == ""
+    assert "-".repeat(4) == "----"
+}
+test "repeat is bounded" fails R0002 {
+    assert len(repeat("abcdefgh", 1000000000)) > 0
+}

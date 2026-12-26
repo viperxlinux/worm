@@ -1,0 +1,179 @@
+// expect-test:
+struct S { xs: List[Int], n: Int }
+
+fn idx(log: List[Int], i: Int) -> (List[Int], Int) { (push(log, i), i) }
+
+test "a move is not left behind by continue or break" {
+    var x = [0]
+    var s = S(xs: [0], n: 0)
+    for o in [Some(1), None, Some(2)] {
+        x = push(x, match o {
+            Some(v) => v
+            None => continue
+        })
+    }
+    for o in [Some(1), None, Some(2)] {
+        s.xs = push(s.xs, match o {
+            Some(v) => v
+            None => break
+        })
+    }
+    assert x == [0, 1, 2]
+    assert s == S(xs: [0, 1], n: 0)
+}
+
+test "compound assignment reads and writes the same slot" {
+    var xs = [1, 2, 3]
+    var i = 0
+    xs[i] += match 1 { _ => {
+        i = 2
+        10
+    } }
+    assert xs == [11, 2, 3]
+    var m: Map[Str, Int] = Map()
+    m["a"] = 1
+    m["a"] *= 5
+    assert m["a"] == 5
+    var text = "a"
+    text += "b"
+    assert text == "ab"
+}
+
+test "pushing into an element is fast and keeps value semantics" {
+    var grid = [[0], [0]]
+    let before = grid
+    var m: Map[Str, List[Int]] = Map()
+    m["k"] = []
+    for j in range(0, 60000) {
+        grid[1] = push(grid[1], j)
+        m["k"] = push(m["k"], j)
+    }
+    assert len(grid[1]) == 60001
+    assert len(m["k"]) == 60000
+    assert before == [[0], [0]]
+}
+
+test "huge sizes fail cleanly" {
+    var n = 0
+    for i in range(0, 9223372036854775807) {
+        n += 1
+        if i == 3 { break }
+    }
+    assert n == 4
+}
+
+struct Field { f: Fn(Int) -> Int }
+struct Gen[T] { f: T }
+fn g(x: Int) -> Str { "global {x}" }
+fn ap(g: Fn(Int) -> Int) -> Fn() -> Int { fn() => 1.g() }
+fn shadow(print: Fn(Str) -> Int) -> Int {
+    let f = fn() => "not printed".print()
+    f()
+}
+fn nested() -> Fn(Int) -> Fn(Int) -> Int { fn(a) => fn(b) => a + b }
+fn in_list() -> List[Fn(Int) -> Int] { [fn(a) => a + 1] }
+fn in_some() -> Option[Fn(Int) -> Int] { Some(fn(a) => a * 2) }
+fn mk() -> Fn() -> (Fn() -> Unit ! io) { fn() => fn() => print("x") }
+
+test "a lambda captures functions it calls with method syntax" {
+    let inc = fn(x: Int) => x + 1
+    let f = fn() => 1.inc()
+    assert f() == 2
+    assert ap(fn(x) => x * 2)() == 2
+    assert shadow(fn(s) => len(s)) == 11
+    assert map([1, 2], fn(v) => v.inc()) == [2, 3]
+    assert g(1) == "global 1"
+}
+
+test "lambda types are inferred through containers and generic fields" {
+    assert nested()(1)(2) == 3
+    assert in_list()[0](1) == 2
+    let h = Gen(f: fn(s: Str) => s + "!")
+    assert h.f("x") == "x!"
+    let _ = mk()
+    let _ = in_some()
+}
+
+test "values print as source" {
+    assert str(["\{x\}"]) == "[\"\\\{x\\\}\"]"
+    assert to_int(9.21e18) == 9210000000000000000
+    assert str(min(0.0 / 0.0, 1.0)) == str(max(1.0, 0.0 / 0.0))
+}
+
+fn same[T](x: T) -> T { x }
+fn through(f: Fn(Int) -> Int ! e) -> Int ! e { same(f)(1) + unwrap_or(first([f]), f)(1) }
+
+test "an effect variable survives a generic call" {
+    assert through(fn(x) => x + 1) == 4
+}
+
+test "raw strings work inside an interpolation" {
+    assert "{`"`}" == "\""
+    assert "{`}`}{`{`}" == "\}\{"
+}
+
+test "a text cannot grow without bound" fails R0002 {
+    var s = "x"
+    for _ in range(0, 40) {
+        s = s + s
+    }
+    assert len(s) > 0
+}
+
+fn apply2[T, U](f: Fn(T) -> U, x: T) -> U { f(x) }
+
+test "a lambda's parameter type can come from a later argument" {
+    assert apply2(fn(x) => x + 1, 41) == 42
+    assert apply2(fn(s) => len(s), "abc") == 3
+}
+
+fn plain(x: Int) -> Int { x }
+fn noisy(x: Int) -> Int ! io {
+    print(x)
+    x
+}
+fn widen() -> List[Fn(Int) -> Int ! io] {
+    var acc: List[Fn(Int) -> Int ! io] = []
+    acc = push(acc, plain)
+    push(acc, noisy)
+}
+fn twenty(t: (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool)) -> Int {
+    match t {
+        (true, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 0
+        (_, true, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 1
+        (_, _, true, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 2
+        (_, _, _, true, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 3
+        (_, _, _, _, true, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 4
+        (_, _, _, _, _, true, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 5
+        (_, _, _, _, _, _, true, _, _, _, _, _, _, _, _, _, _, _, _, _) => 6
+        (_, _, _, _, _, _, _, true, _, _, _, _, _, _, _, _, _, _, _, _) => 7
+        (_, _, _, _, _, _, _, _, true, _, _, _, _, _, _, _, _, _, _, _) => 8
+        (_, _, _, _, _, _, _, _, _, true, _, _, _, _, _, _, _, _, _, _) => 9
+        _ => 10
+    }
+}
+struct Tree { kids: List[Tree] }
+fn bushy() -> Tree {
+    var t = Tree(kids: [])
+    for _ in range(0, 100) {
+        t = Tree(kids: [t, t])
+    }
+    t
+}
+
+test "a pure function fits where the type was fixed as effectful" {
+    assert len(widen()) == 2
+    assert twenty((false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true)) == 10
+}
+
+test "the text of a value with shared parts is bounded" fails R0002 {
+    assert len(str(bushy())) > 0
+}
+
+test "a failed assertion on huge values still reports" fails R0006 {
+    assert bushy() == Tree(kids: [])
+}
+
+test "a closing brace in a text is just a character" {
+    assert len("}") == 1 && "a}b" == "a\}b"
+}

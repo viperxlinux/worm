@@ -1,0 +1,7 @@
+// expect: E0002 E0002
+fn a() -> Str { "{}" }
+
+fn b() -> Int {
+    let t = (1, 2
+    3
+}

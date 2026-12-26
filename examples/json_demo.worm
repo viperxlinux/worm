@@ -1,0 +1,46 @@
+// Parsing and building JSON with the library in lib/json.worm, which was
+// written by an AI agent from the language reference alone.
+import "lib/json.worm"
+
+fn names(doc: Json) -> List[Str] {
+    match field(doc, "tools") {
+        Some(JArr(items)) => {
+            var out: List[Str] = []
+            for item in items {
+                match field(item, "name") {
+                    Some(JStr(name)) => out = push(out, name)
+                    _ => continue
+                }
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+fn main() ! io {
+    let text = `{"tools": [{"name": "search", "cost": 2}, {"name": "write"}], "ok": true}`
+    match parse_json(text) {
+        Ok(doc) => {
+            print(names(doc))
+            print(to_json(obj([("count", JInt(len(names(doc)))), ("first", JStr("search"))])))
+        }
+        Err(e) => print(describe_json_error(text, e))
+    }
+    match parse_json(`{"tools": [1, 2`) {
+        Ok(_) => print("unexpected")
+        Err(e) => print(describe_json_error(`{"tools": [1, 2`, e))
+    }
+}
+
+test "tool names are read in order" {
+    let doc = parse_json(`{"tools": [{"name": "a"}, {"x": 1}, {"name": "b"}]}`)
+    assert ok(doc).map_names() == ["a", "b"]
+}
+
+fn map_names(doc: Option[Json]) -> List[Str] {
+    match doc {
+        Some(d) => names(d)
+        None => []
+    }
+}

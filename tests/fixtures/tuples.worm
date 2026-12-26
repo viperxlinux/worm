@@ -1,0 +1,111 @@
+// expect-test:
+enum E { A(Int), B }
+
+fn divmod(a: Int, b: Int) -> (Int, Int)
+    requires b != 0
+{
+    (a / b, a % b)
+}
+
+fn classify(o: Option[E]) -> Str {
+    match o {
+        Some(A(0)) => "zero"
+        Some(A(k)) => "a{k}"
+        Some(B) => "b"
+        None => "none"
+    }
+}
+
+fn sign(pair: (Int, Bool)) -> Str {
+    match pair {
+        (0, _) => "zero"
+        (_, true) => "flagged"
+        (n, false) => if n > 0 { "pos" } else { "neg" }
+    }
+}
+
+fn first_digit(s: Str) -> Option[Int] {
+    for c in chars(s) {
+        if is_digit(c) { return Some(ord(c) - ord("0")) }
+    }
+    None
+}
+
+fn forever(x: Int) -> Int {
+    var n = x
+    while true {
+        n += 1
+        if n > 10 { return n }
+    }
+}
+
+fn to_num(s: Str) -> Result[Int, E] {
+    let n = map_err(parse_int(s), fn(msg) => B)?
+    Ok(n)
+}
+
+fn nothing() -> Result[Unit, Str] {
+    Ok(())
+}
+
+test "tuples build, destructure and compare" {
+    let (q, r) = divmod(17, 5)
+    assert q == 3 && r == 2
+    assert divmod(9, 3) == (3, 0)
+    var (a, b) = (1, "x")
+    a += 1
+    assert (a, b) == (2, "x")
+    assert "{(1, "s", [2.0])}" == "(1, \"s\", [2.0])"
+}
+
+test "loops over pairs" {
+    var out: List[Str] = []
+    for (i, w) in enumerate(["a", "b"]) {
+        out = push(out, "{i}:{w}")
+    }
+    assert out == ["0:a", "1:b"]
+    var m: Map[Str, Int] = Map()
+    m["k"] = 1
+    m["j"] = 2
+    assert entries(m) == [("j", 2), ("k", 1)]
+    assert zip([1, 2, 3], ["a", "b"]) == [(1, "a"), (2, "b")]
+    let pairs = map(zip([1, 2], [10, 20]), fn(p) => {
+        let (x, y) = p
+        x + y
+    })
+    assert pairs == [11, 22]
+}
+
+test "nested patterns are checked exhaustively" {
+    assert classify(Some(A(0))) == "zero"
+    assert classify(Some(A(7))) == "a7"
+    assert classify(Some(B)) == "b"
+    assert classify(None) == "none"
+    assert sign((0, true)) == "zero"
+    assert sign((5, false)) == "pos"
+    assert sign((-5, true)) == "flagged"
+}
+
+test "characters, stacks and conversions" {
+    assert first_digit("ab7c") == Some(7)
+    assert first_digit("abc") == None
+    assert is_alpha("é") && is_space(" \t") && !is_digit("")
+    assert chr(65) == "A"
+    assert last([1, 2, 3]) == Some(3)
+    assert first([1, 2, 3]) == Some(1)
+    let none: List[Int] = []
+    assert last(none) == None
+    assert pop([1, 2, 3]) == [1, 2]
+    assert ok_or(Some(1), "e") == Ok(1)
+    assert ok_or(first(none), "empty") == Err("empty")
+    assert to_num("x") == Err(B)
+    assert to_num("4") == Ok(4)
+    assert nothing() == Ok(())
+    assert forever(3) == 11
+}
+
+test "if without else yields nothing" {
+    var hits = 0
+    if hits == 0 { hits += 1 }
+    assert hits == 1
+}

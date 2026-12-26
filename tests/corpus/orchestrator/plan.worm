@@ -1,0 +1,262 @@
+// Plan runner: runs a list of steps against a tool registry and keeps a trace.
+// An argument may refer to the result of an earlier step with {"$ref": N}
+// (N is the 0-based index of that step).
+import "json.worm"
+import "tools.worm"
+
+struct Step { tool: Str, args: Json }
+
+struct TraceEntry { step: Int, tool: Str, args: Json, result: Json }
+
+// Every variant that concerns one step starts with that step's index.
+enum PlanError {
+    UnknownTool(Int, Str)
+    BadRef(Int, Int)                  // step, the index it referred to
+    StepFailed(Int, Str, ToolError)   // step, tool name, what the tool said
+    BadPlan(Str)                      // the plan document itself is malformed
+}
+
+// `trace` holds the steps that succeeded, in order. `error` is the first failure.
+struct Outcome { trace: List[TraceEntry], error: Option[PlanError] }
+
+fn succeeded(o: Outcome) -> Bool {
+    is_none(o.error)
+}
+
+// The step an error is about, if any.
+fn error_step(e: PlanError) -> Option[Int] {
+    match e {
+        UnknownTool(i, _) => Some(i)
+        BadRef(i, _) => Some(i)
+        StepFailed(i, _, _) => Some(i)
+        BadPlan(_) => None
+    }
+}
+
+// Replaces every {"$ref": N} inside `j` by results[N].
+fn resolve_refs(j: Json, results: List[Json], step: Int) -> Result[Json, PlanError] {
+    match j {
+        JObj(m) => {
+            match get(m, "$ref") {
+                Some(JInt(n)) if len(m) == 1 && n >= 0 && n < len(results) => Ok(results[n])
+                Some(JInt(n)) if len(m) == 1 => Err(BadRef(step, n))
+                _ => {
+                    var out: Map[Str, Json] = Map()
+                    for (k, v) in entries(m) {
+                        out = insert(out, k, resolve_refs(v, results, step)?)
+                    }
+                    Ok(JObj(out))
+                }
+            }
+        }
+        JArr(items) => {
+            var out: List[Json] = []
+            for item in items {
+                out = push(out, resolve_refs(item, results, step)?)
+            }
+            Ok(JArr(out))
+        }
+        other => Ok(other)
+    }
+}
+
+// The pure half of running step `i`: find the tool, resolve the arguments.
+fn prepare(reg: Registry, steps: List[Step], i: Int, results: List[Json]) -> Result[(Tool, Json), PlanError]
+    requires i >= 0 && i < len(steps)
+    requires len(results) == i
+{
+    let st = steps[i]
+    let tool = ok_or(find_tool(reg, st.tool), UnknownTool(i, st.tool))?
+    let args = resolve_refs(st.args, results, i)?
+    Ok((tool, args))
+}
+
+// Runs every step in order with all effects available; stops at the first failure.
+fn run_plan(reg: Registry, steps: List[Step]) -> Outcome ! io, fs
+    ensures len(result.trace) <= len(steps)
+    ensures is_some(result.error) || len(result.trace) == len(steps)
+{
+    var trace: List[TraceEntry] = []
+    var results: List[Json] = []
+    for (i, st) in enumerate(steps) {
+        match prepare(reg, steps, i, results) {
+            Err(e) => return Outcome(trace: trace, error: Some(e))
+            Ok((tool, args)) => match call_tool(tool, args) {
+                Err(e) => return Outcome(trace: trace, error: Some(StepFailed(i, st.tool, e)))
+                Ok(v) => {
+                    results = push(results, v)
+                    trace = push(trace, TraceEntry(step: i, tool: st.tool, args: args, result: v))
+                }
+            }
+        }
+    }
+    Outcome(trace: trace, error: None)
+}
+
+// The same runner without effects: a step that needs `io` or `fs` fails with
+// StepFailed(i, tool, NeedsEffect(..)) and nothing effectful ever happens.
+fn run_plan_pure(reg: Registry, steps: List[Step]) -> Outcome
+    ensures len(result.trace) <= len(steps)
+    ensures is_some(result.error) || len(result.trace) == len(steps)
+{
+    var trace: List[TraceEntry] = []
+    var results: List[Json] = []
+    for (i, st) in enumerate(steps) {
+        match prepare(reg, steps, i, results) {
+            Err(e) => return Outcome(trace: trace, error: Some(e))
+            Ok((tool, args)) => match call_pure(tool, args) {
+                Err(e) => return Outcome(trace: trace, error: Some(StepFailed(i, st.tool, e)))
+                Ok(v) => {
+                    results = push(results, v)
+                    trace = push(trace, TraceEntry(step: i, tool: st.tool, args: args, result: v))
+                }
+            }
+        }
+    }
+    Outcome(trace: trace, error: None)
+}
+
+fn step_from_json(i: Int, j: Json) -> Result[Step, PlanError] {
+    match (field(j, "tool"), field(j, "args")) {
+        (Some(JStr(name)), Some(JObj(m))) => Ok(Step(tool: name, args: JObj(m)))
+        (Some(JStr(name)), None) => Ok(Step(tool: name, args: obj([])))
+        (Some(JStr(_)), Some(other)) => Err(BadPlan("step {i}: `args` must be an object, got {type_name(other)}"))
+        (Some(other), _) => Err(BadPlan("step {i}: `tool` must be a string, got {type_name(other)}"))
+        (None, _) => Err(BadPlan("step {i}: missing `tool`"))
+    }
+}
+
+// A plan document is a JSON array of {"tool": name, "args": {...}}.
+fn parse_plan(text: Str) -> Result[List[Step], PlanError] {
+    let doc = map_err(parse_json(text), fn(e) => BadPlan(describe_json_error(text, e)))?
+    match doc {
+        JArr(items) => {
+            var steps: List[Step] = []
+            for (i, item) in enumerate(items) {
+                steps = push(steps, step_from_json(i, item)?)
+            }
+            Ok(steps)
+        }
+        other => Err(BadPlan("a plan must be an array, got {type_name(other)}"))
+    }
+}
+
+fn describe_tool_error(e: ToolError) -> Str {
+    match e {
+        MissingArg(name) => "missing argument `{name}`"
+        WrongType(name, want, got) => "argument `{name}` must be {want}, got {got}"
+        Failed(msg) => msg
+        NeedsEffect(fx) => "needs the `{fx}` effect, which this runner does not have"
+    }
+}
+
+fn describe_plan_error(e: PlanError) -> Str {
+    match e {
+        UnknownTool(i, name) => "step {i}: unknown tool `{name}`"
+        BadRef(i, n) if n >= i => "step {i}: $ref {n} does not point at an earlier step"
+        BadRef(i, n) => "step {i}: $ref {n} is not a valid step index"
+        StepFailed(i, name, te) => "step {i} ({name}): {describe_tool_error(te)}"
+        BadPlan(msg) => "bad plan: {msg}"
+    }
+}
+
+fn trace_lines(o: Outcome) -> List[Str] {
+    map(o.trace, fn(t) => "#{t.step} {t.tool} {to_json(t.args)} -> {to_json(t.result)}")
+}
+
+fn ref(n: Int) -> Json
+    requires n >= 0
+{
+    obj([("$ref", JInt(n))])
+}
+
+test "resolve_refs replaces nested references" {
+    let results = [JInt(7), JStr("x")]
+    assert resolve_refs(ref(0), results, 2) == Ok(JInt(7))
+    assert resolve_refs(obj([("a", JArr([ref(1), JInt(1)]))]), results, 2) ==
+        Ok(obj([("a", JArr([JStr("x"), JInt(1)]))]))
+    assert resolve_refs(ref(2), results, 2) == Err(BadRef(2, 2))
+    assert resolve_refs(obj([("$ref", JInt(-1))]), results, 2) == Err(BadRef(2, -1))
+}
+
+test "a $ref with other keys is ordinary data" {
+    let j = obj([("$ref", JInt(0)), ("x", JInt(1))])
+    assert resolve_refs(j, [JNull], 1) == Ok(j)
+}
+
+test "pure plan chains results" {
+    let steps = [
+        Step(tool: "add", args: obj([("a", JInt(2)), ("b", JInt(3))])),
+        Step(tool: "add", args: obj([("a", ref(0)), ("b", JInt(10))])),
+        Step(tool: "concat", args: obj([("parts", JArr([JStr("total="), ref(1)]))]))
+    ]
+    let o = run_plan_pure(default_registry(), steps)
+    assert succeeded(o)
+    assert map(o.trace, fn(t) => t.result) == [JInt(5), JInt(15), JStr("total=15")]
+    assert trace_lines(o)[1] == "#1 add \{\"a\":5,\"b\":10\} -> 15"
+}
+
+test "stops at the first failure and names the step" {
+    let steps = [
+        Step(tool: "add", args: obj([("a", JInt(1)), ("b", JInt(1))])),
+        Step(tool: "div", args: obj([("a", ref(0)), ("b", JInt(0))])),
+        Step(tool: "add", args: obj([("a", JInt(1)), ("b", JInt(1))]))
+    ]
+    let o = run_plan_pure(default_registry(), steps)
+    assert len(o.trace) == 1
+    assert o.error == Some(StepFailed(1, "div", Failed("division by zero")))
+    assert describe_plan_error(StepFailed(1, "div", Failed("division by zero"))) == "step 1 (div): division by zero"
+}
+
+test "unknown tool and forward reference" {
+    let reg = default_registry()
+    let o1 = run_plan_pure(reg, [Step(tool: "nope", args: obj([]))])
+    assert o1.error == Some(UnknownTool(0, "nope"))
+    let o2 = run_plan_pure(reg, [Step(tool: "upper", args: obj([("text", ref(0))]))])
+    assert o2.error == Some(BadRef(0, 0))
+    assert unwrap_or(ok(map_err(ok_or(o2.error, ""), fn(e) => e)), BadPlan("")) == BadRef(0, 0)
+    assert describe_plan_error(BadRef(0, 0)) == "step 0: $ref 0 does not point at an earlier step"
+    assert error_step(BadRef(3, 0)) == Some(3)
+}
+
+test "the pure runner refuses effectful steps" {
+    let steps = [
+        Step(tool: "upper", args: obj([("text", JStr("ok"))])),
+        Step(tool: "say", args: obj([("text", ref(0))]))
+    ]
+    let o = run_plan_pure(default_registry(), steps)
+    assert len(o.trace) == 1
+    assert o.error == Some(StepFailed(1, "say", NeedsEffect("io")))
+}
+
+test "parse_plan" {
+    let text = "[\{\"tool\": \"add\", \"args\": \{\"a\": 1, \"b\": 2\}\}, \{\"tool\": \"length\"\}]"
+    assert parse_plan(text) == Ok([
+        Step(tool: "add", args: obj([("a", JInt(1)), ("b", JInt(2))])),
+        Step(tool: "length", args: obj([]))
+    ])
+    assert parse_plan("\{\}") == Err(BadPlan("a plan must be an array, got object"))
+    assert parse_plan("[\{\"args\": 1\}]") == Err(BadPlan("step 0: missing `tool`"))
+    assert parse_plan("[\{\"tool\": 1\}]") == Err(BadPlan("step 0: `tool` must be a string, got integer"))
+    assert parse_plan("[") == Err(BadPlan("unexpected end of input at line 1, column 2"))
+}
+
+test "prepare rejects an out-of-range step" fails R0004 {
+    let _ = prepare(default_registry(), [], 0, [])
+}
+
+test "ref rejects a negative index" fails R0004 {
+    let _ = ref(-1)
+}
+
+test "effectful plan writes and reads a file" ! io, fs {
+    let path = "target/plan_test_out.txt"
+    let steps = [
+        Step(tool: "write_file", args: obj([("path", JStr(path)), ("text", JStr("hello"))])),
+        Step(tool: "read_file", args: obj([("path", JStr(path))])),
+        Step(tool: "length", args: obj([("value", ref(1))]))
+    ]
+    let o = run_plan(default_registry(), steps)
+    assert o.error == None
+    assert map(o.trace, fn(t) => t.result) == [JInt(5), JStr("hello"), JInt(5)]
+}

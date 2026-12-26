@@ -1,0 +1,79 @@
+// Demo: parse a plan from JSON, show the registry, run the plan twice
+// (once with no effects, once with io + fs) and print the traces.
+import "json.worm"
+import "tools.worm"
+import "plan.worm"
+
+fn demo_plan_text(path: Str) -> Str {
+    let lines = [
+        "[",
+        "  \{\"tool\": \"add\",        \"args\": \{\"a\": 19, \"b\": 23\}\},",
+        "  \{\"tool\": \"concat\",     \"args\": \{\"parts\": [\"the answer is \", \{\"$ref\": 0\}]\}\},",
+        "  \{\"tool\": \"upper\",      \"args\": \{\"text\": \{\"$ref\": 1\}\}\},",
+        "  \{\"tool\": \"say\",        \"args\": \{\"text\": \{\"$ref\": 2\}\}\},",
+        "  \{\"tool\": \"write_file\", \"args\": \{\"path\": {quote(path)}, \"text\": \{\"$ref\": 2\}\}\},",
+        "  \{\"tool\": \"read_file\",  \"args\": \{\"path\": {quote(path)}\}\},",
+        "  \{\"tool\": \"length\",     \"args\": \{\"value\": \{\"$ref\": 5\}\}\},",
+        "  \{\"tool\": \"div\",        \"args\": \{\"a\": \{\"$ref\": 6\}, \"b\": 0\}\},",
+        "  \{\"tool\": \"say\",        \"args\": \{\"text\": \"never reached\"\}\}",
+        "]"
+    ]
+    join(lines, "\n")
+}
+
+fn report(title: Str, o: Outcome) ! io {
+    print("== {title} ==")
+    for line in trace_lines(o) {
+        print("  {line}")
+    }
+    match o.error {
+        None => print("  ok: {len(o.trace)} steps")
+        Some(e) => print("  FAILED after {len(o.trace)} steps: {describe_plan_error(e)}")
+    }
+}
+
+fn main() -> Result[Unit, PlanError] ! io, fs {
+    let reg = default_registry()
+    print("== tools ==")
+    for line in describe_tools(reg) {
+        print("  {line}")
+    }
+    let path = "target/demo_out.txt"
+    let steps = parse_plan(demo_plan_text(path))?
+    report("pure runner (no effects granted)", run_plan_pure(reg, steps))
+    report("full runner (io, fs)", run_plan(reg, steps))
+    Ok(())
+}
+
+test "the demo plan parses into nine steps" {
+    match parse_plan(demo_plan_text("/x/\"y\"")) {
+        Ok(steps) => {
+            assert len(steps) == 9
+            assert steps[5].args == obj([("path", JStr("/x/\"y\""))])
+        }
+        Err(e) => panic(describe_plan_error(e))
+    }
+}
+
+test "the demo plan stops at say when run purely" {
+    match parse_plan(demo_plan_text("/unused")) {
+        Ok(steps) => {
+            let o = run_plan_pure(default_registry(), steps)
+            assert len(o.trace) == 3
+            assert o.error == Some(StepFailed(3, "say", NeedsEffect("io")))
+        }
+        Err(e) => panic(describe_plan_error(e))
+    }
+}
+
+test "the demo plan stops at div when run with effects" ! io, fs {
+    let path = "target/demo_test_out.txt"
+    match parse_plan(demo_plan_text(path)) {
+        Ok(steps) => {
+            let o = run_plan(default_registry(), steps)
+            assert len(o.trace) == 7
+            assert error_step(unwrap_or(o.error, BadPlan(""))) == Some(7)
+        }
+        Err(e) => panic(describe_plan_error(e))
+    }
+}

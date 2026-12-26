@@ -1,0 +1,10 @@
+// expect: E0002 E0002 E0002
+fn Bad() { }
+
+fn ok() -> Int { 1 }
+
+fn two() { let a = 1 let b = 2 }
+
+let top = 5
+
+fn fine() -> Int { 2 }

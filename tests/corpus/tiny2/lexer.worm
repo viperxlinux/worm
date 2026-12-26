@@ -1,0 +1,273 @@
+// lexer.worm - turns Tiny source text into tokens with positions.
+
+struct Pos { line: Int, col: Int }
+
+enum TokKind {
+    TInt(Int)
+    TStr(Str)
+    TIdent(Str)
+    TKw(Str)
+    TOp(Str)
+    TLParen
+    TRParen
+    TEof
+}
+
+struct Token { kind: TokKind, pos: Pos }
+
+enum LexError {
+    BadChar(Str, Pos)
+    BadInt(Str, Pos)
+    UnterminatedStr(Pos)          // position of the opening quote
+    BadStrEscape(Str, Pos)
+}
+
+struct Cursor { cs: List[Str], i: Int, pos: Pos }
+
+fn cursor_new(src: Str) -> Cursor {
+    Cursor(cs: chars(src), i: 0, pos: Pos(line: 1, col: 1))
+}
+
+fn at_end(c: Cursor) -> Bool { c.i >= len(c.cs) }
+
+fn peek_at(c: Cursor, k: Int) -> Str
+    requires k >= 0
+{
+    if c.i + k < len(c.cs) { c.cs[c.i + k] } else { "" }
+}
+
+fn peek(c: Cursor) -> Str { peek_at(c, 0) }
+
+fn advance(c: Cursor) -> Cursor
+    requires !at_end(c)
+    ensures result.i == c.i + 1
+{
+    if c.cs[c.i] == "\n" {
+        Cursor(..c, i: c.i + 1, pos: Pos(line: c.pos.line + 1, col: 1))
+    } else {
+        Cursor(..c, i: c.i + 1, pos: Pos(..c.pos, col: c.pos.col + 1))
+    }
+}
+
+// Consumes characters while `pred` holds; returns the text and the new cursor.
+fn take_while(c: Cursor, pred: Fn(Str) -> Bool) -> (Str, Cursor) {
+    var cur = c
+    var text = ""
+    while !at_end(cur) && pred(peek(cur)) {
+        text = text + peek(cur)
+        cur = advance(cur)
+    }
+    (text, cur)
+}
+
+fn skip_line(c: Cursor) -> Cursor {
+    let (_, rest) = take_while(c, fn(ch) => ch != "\n")
+    rest
+}
+
+fn is_ident_start(ch: Str) -> Bool { is_alpha(ch) || ch == "_" }
+fn is_ident_part(ch: Str) -> Bool { is_alpha(ch) || is_digit(ch) || ch == "_" }
+
+fn is_keyword(word: Str) -> Bool {
+    any(["let", "in", "if", "then", "else", "true", "false"], fn(k) => k == word)
+}
+
+fn lex_symbol(c: Cursor) -> Result[(TokKind, Cursor), LexError]
+    requires !at_end(c)
+{
+    let ch = peek(c)
+    let two = ch + peek_at(c, 1)
+    if any(["==", "!=", "<=", ">=", "->", "++"], fn(op) => op == two) {
+        return Ok((TOp(two), advance(advance(c))))
+    }
+    match ch {
+        "(" => Ok((TLParen, advance(c)))
+        ")" => Ok((TRParen, advance(c)))
+        _ => if contains("+-*/<>=\\", ch) {
+            Ok((TOp(ch), advance(c)))
+        } else {
+            Err(BadChar(ch, c.pos))
+        }
+    }
+}
+
+// Lexes a string literal whose opening quote is under the cursor.
+// Escapes: \n \t \" \\. A string may not span lines.
+fn lex_string(c: Cursor) -> Result[(Str, Cursor), LexError]
+    requires peek(c) == "\""
+{
+    let start = c.pos
+    var cur = advance(c)
+    var text = ""
+    while !at_end(cur) {
+        let ch = peek(cur)
+        if ch == "\"" {
+            return Ok((text, advance(cur)))
+        }
+        if ch == "\n" {
+            return Err(UnterminatedStr(start))
+        }
+        if ch == "\\" {
+            let esc = peek_at(cur, 1)
+            text += match esc {
+                "n" => "\n"
+                "t" => "\t"
+                "\"" => "\""
+                "\\" => "\\"
+                "" => return Err(UnterminatedStr(start))
+                _ => return Err(BadStrEscape(esc, cur.pos))
+            }
+            cur = advance(advance(cur))
+        } else {
+            text += ch
+            cur = advance(cur)
+        }
+    }
+    Err(UnterminatedStr(start))
+}
+
+fn tokenize(src: Str) -> Result[List[Token], LexError] {
+    var c = cursor_new(src)
+    var toks: List[Token] = []
+    while !at_end(c) {
+        let ch = peek(c)
+        let start = c.pos
+        if is_space(ch) {
+            c = advance(c)
+        } else if ch == "#" {
+            c = skip_line(c)
+        } else if is_digit(ch) {
+            let (text, rest) = take_while(c, is_digit)
+            let n = map_err(parse_int(text), fn(_e) => BadInt(text, start))?
+            toks = push(toks, Token(kind: TInt(n), pos: start))
+            c = rest
+        } else if ch == "\"" {
+            let (text, rest) = lex_string(c)?
+            toks = push(toks, Token(kind: TStr(text), pos: start))
+            c = rest
+        } else if is_ident_start(ch) {
+            let (word, rest) = take_while(c, is_ident_part)
+            let kind = if is_keyword(word) { TKw(word) } else { TIdent(word) }
+            toks = push(toks, Token(kind: kind, pos: start))
+            c = rest
+        } else {
+            let (kind, rest) = lex_symbol(c)?
+            toks = push(toks, Token(kind: kind, pos: start))
+            c = rest
+        }
+    }
+    toks = push(toks, Token(kind: TEof, pos: c.pos))
+    Ok(toks)
+}
+
+fn show_pos(p: Pos) -> Str { "{p.line}:{p.col}" }
+
+// A string as it is written in tiny source, quotes and escapes included.
+fn show_str_lit(s: Str) -> Str
+    ensures len(result) >= len(s) + 2
+{
+    let body = map(chars(s), fn(ch) => match ch {
+        "\n" => "\\n"
+        "\t" => "\\t"
+        "\"" => "\\\""
+        "\\" => "\\\\"
+        other => other
+    })
+    "\"" + join(body, "") + "\""
+}
+
+fn show_kind(k: TokKind) -> Str {
+    match k {
+        TInt(n) => "integer {n}"
+        TStr(s) => "string {show_str_lit(s)}"
+        TIdent(name) => "identifier '{name}'"
+        TKw(word) => "keyword '{word}'"
+        TOp(op) => "'{op}'"
+        TLParen => "'('"
+        TRParen => "')'"
+        TEof => "end of input"
+    }
+}
+
+fn show_lex_error(e: LexError) -> Str {
+    match e {
+        BadChar(ch, pos) => "{show_pos(pos)}: unexpected character '{ch}'"
+        UnterminatedStr(pos) => "{show_pos(pos)}: string literal is not closed"
+        BadStrEscape(esc, pos) => "{show_pos(pos)}: unknown escape '\\{esc}' in a string literal"
+        BadInt(text, pos) => "{show_pos(pos)}: integer literal '{text}' does not fit in 64 bits"
+    }
+}
+
+fn kinds_of(src: Str) -> List[TokKind] {
+    match tokenize(src) {
+        Ok(toks) => map(toks, fn(t) => t.kind)
+        Err(_) => []
+    }
+}
+
+test "empty input is just Eof" {
+    assert kinds_of("") == [TEof]
+    assert kinds_of("   \n  ") == [TEof]
+}
+
+test "integers, identifiers and keywords" {
+    assert kinds_of("let x1 = 42 in x1") ==
+        [TKw("let"), TIdent("x1"), TOp("="), TInt(42), TKw("in"), TIdent("x1"), TEof]
+}
+
+test "two-character operators win over one-character ones" {
+    assert kinds_of("a<=b == c -> d") ==
+        [TIdent("a"), TOp("<="), TIdent("b"), TOp("=="), TIdent("c"), TOp("->"), TIdent("d"), TEof]
+    assert kinds_of("\\x->x") == [TOp("\\"), TIdent("x"), TOp("->"), TIdent("x"), TEof]
+}
+
+test "positions track lines and columns" {
+    let toks = tokenize("ab\n  cd # comment\n(")
+    match toks {
+        Ok(ts) => {
+            assert len(ts) == 4
+            assert ts[0].pos == Pos(line: 1, col: 1)
+            assert ts[1].pos == Pos(line: 2, col: 3)
+            assert ts[2].pos == Pos(line: 3, col: 1)
+            assert ts[2].kind == TLParen
+        }
+        Err(e) => panic(show_lex_error(e))
+    }
+}
+
+test "bad character is a typed error with a position" {
+    assert tokenize("1 + $") == Err(BadChar("$", Pos(line: 1, col: 5)))
+    assert show_lex_error(BadChar("$", Pos(line: 1, col: 5))) == "1:5: unexpected character '$'"
+}
+
+test "integer literal that overflows" {
+    assert is_err(tokenize("99999999999999999999"))
+    assert is_ok(tokenize("9223372036854775807"))
+}
+
+test "advance keeps the character list" {
+    let c = advance(cursor_new("xy"))
+    assert peek(c) == "y"
+    assert c.pos.col == 2
+    assert len(c.cs) == 2
+}
+
+test "string literals and the ++ operator" {
+    assert kinds_of("\"hi\" ++ \"\"") == [TStr("hi"), TOp("++"), TStr(""), TEof]
+    assert kinds_of("\"a\\n\\\"b\\\\\"") == [TStr("a\n\"b\\"), TEof]
+    assert kinds_of("1 + +2") == [TInt(1), TOp("+"), TOp("+"), TInt(2), TEof]
+    assert kinds_of("\"# not a comment\"") == [TStr("# not a comment"), TEof]
+    assert show_kind(TStr("a\"b")) == "string \"a\\\"b\""
+}
+
+test "string literal errors carry positions" {
+    assert tokenize("1 + \"abc") == Err(UnterminatedStr(Pos(line: 1, col: 5)))
+    assert tokenize("\"abc\ndef\"") == Err(UnterminatedStr(Pos(line: 1, col: 1)))
+    assert tokenize("\"a\\qb\"") == Err(BadStrEscape("q", Pos(line: 1, col: 3)))
+    assert tokenize("\"a\\") == Err(UnterminatedStr(Pos(line: 1, col: 1)))
+    assert show_lex_error(UnterminatedStr(Pos(line: 2, col: 7))) == "2:7: string literal is not closed"
+}
+
+test "lex_string needs an opening quote" fails R0004 {
+    let _ = lex_string(cursor_new("abc"))
+}

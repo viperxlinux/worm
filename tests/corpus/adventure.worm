@@ -1,0 +1,243 @@
+// A tiny text-adventure engine.
+
+struct Room {
+    name: Str,
+    description: Str,
+    exits: Map[Str, Str],      // direction -> room id
+    items: List[Str],
+    locked_by: Option[Str],    // item needed to enter
+}
+
+struct Game {
+    rooms: Map[Str, Room],
+    location: Str,
+    inventory: List[Str],
+    moves: Int,
+    won: Bool,
+}
+
+struct Step {
+    game: Game,
+    output: Str,
+}
+
+enum Action {
+    Go(Str)
+    Take(Str)
+    Drop(Str)
+    Look
+    Inventory
+    Unknown(Str)
+}
+
+fn exits_of(pairs: List[List[Str]]) -> Map[Str, Str] {
+    var m: Map[Str, Str] = Map()
+    for p in pairs {
+        m[p[0]] = p[1]
+    }
+    m
+}
+
+fn new_game() -> Game {
+    var rooms: Map[Str, Room] = Map()
+    rooms["hall"] = Room(
+        name: "Hall",
+        description: "A dusty hall with doors in every direction.",
+        exits: exits_of([["north", "library"], ["east", "kitchen"], ["down", "vault"]]),
+        items: [],
+        locked_by: None
+    )
+    rooms["library"] = Room(
+        name: "Library",
+        description: "Shelves of rotting books.",
+        exits: exits_of([["south", "hall"]]),
+        items: ["key", "book"],
+        locked_by: None
+    )
+    rooms["kitchen"] = Room(
+        name: "Kitchen",
+        description: "Cold stove, colder soup.",
+        exits: exits_of([["west", "hall"]]),
+        items: ["lamp"],
+        locked_by: None
+    )
+    rooms["vault"] = Room(
+        name: "Vault",
+        description: "Gold everywhere. You win!",
+        exits: exits_of([["up", "hall"]]),
+        items: ["gold"],
+        locked_by: Some("key")
+    )
+    Game(rooms: rooms, location: "hall", inventory: [], moves: 0, won: false)
+}
+
+fn parse_action(line: Str) -> Action {
+    let words = filter(split(lower(trim(line)), " "), fn(w) => w != "")
+    if len(words) == 0 { return Unknown("") }
+    let verb = words[0]
+    let arg = if len(words) > 1 { words[1] } else { "" }
+    match verb {
+        "go" => if arg == "" { Unknown(line) } else { Go(arg) }
+        "north" => Go("north")
+        "south" => Go("south")
+        "east" => Go("east")
+        "west" => Go("west")
+        "up" => Go("up")
+        "down" => Go("down")
+        "take" => if arg == "" { Unknown(line) } else { Take(arg) }
+        "drop" => if arg == "" { Unknown(line) } else { Drop(arg) }
+        "look" => Look
+        "inventory" => Inventory
+        "i" => Inventory
+        _ => Unknown(line)
+    }
+}
+
+fn current_room(g: Game) -> Room
+    requires has(g.rooms, g.location)
+{
+    g.rooms[g.location]
+}
+
+fn describe_room(r: Room) -> Str {
+    let items = if len(r.items) == 0 { "nothing" } else { join(r.items, ", ") }
+    "{r.name}: {r.description}\n  exits: {join(keys(r.exits), ", ")}\n  you see: {items}"
+}
+
+fn without(xs: List[Str], x: Str) -> List[Str] {
+    filter(xs, fn(y) => y != x)
+}
+
+fn step(g: Game, action: Action) -> Step {
+    let room = current_room(g)
+    var next = g
+    next.moves = g.moves + 1
+    match action {
+        Look => Step(game: next, output: describe_room(room))
+        Inventory => {
+            let text = if len(g.inventory) == 0 { "You carry nothing." } else { "You carry: {join(g.inventory, ", ")}" }
+            Step(game: next, output: text)
+        }
+        Unknown(text) => Step(game: g, output: "I don't understand '{text}'.")
+        Go(dir) => {
+            match get(room.exits, dir) {
+                None => Step(game: next, output: "You can't go {dir}.")
+                Some(target_id) => {
+                    let target = g.rooms[target_id]
+                    match target.locked_by {
+                        Some(item) => {
+                            if !any(g.inventory, fn(i) => i == item) {
+                                return Step(game: next, output: "The {target.name} is locked. You need the {item}.")
+                            }
+                        }
+                        None => {}
+                    }
+                    next.location = target_id
+                    next.won = target_id == "vault"
+                    Step(game: next, output: describe_room(target))
+                }
+            }
+        }
+        Take(item) => {
+            if !any(room.items, fn(i) => i == item) {
+                return Step(game: next, output: "There is no {item} here.")
+            }
+            var r = room
+            r.items = without(room.items, item)
+            next.rooms[g.location] = r
+            next.inventory = push(g.inventory, item)
+            Step(game: next, output: "Taken: {item}.")
+        }
+        Drop(item) => {
+            if !any(g.inventory, fn(i) => i == item) {
+                return Step(game: next, output: "You don't have {item}.")
+            }
+            var r = room
+            r.items = push(room.items, item)
+            next.rooms[g.location] = r
+            next.inventory = without(g.inventory, item)
+            Step(game: next, output: "Dropped: {item}.")
+        }
+    }
+}
+
+fn play(g: Game, script: List[Str]) -> Game {
+    fold(script, g, fn(acc, line) => step(acc, parse_action(line)).game)
+}
+
+fn main() ! io {
+    let script = [
+        "look",
+        "down",
+        "go north",
+        "take key",
+        "take sword",
+        "take book",
+        "inventory",
+        "drop book",
+        "dance wildly",
+        "south",
+        "go west",
+        "down",
+    ]
+    var game = new_game()
+    for line in script {
+        print("> {line}")
+        let s = step(game, parse_action(line))
+        game = s.game
+        print(s.output)
+        if game.won { break }
+    }
+    print("")
+    if game.won {
+        print("You won in {game.moves} moves carrying {join(game.inventory, ", ")}.")
+    } else {
+        print("The adventure ends in the {current_room(game).name}.")
+    }
+}
+
+test "parsing" {
+    assert parse_action("go north") == Go("north")
+    assert parse_action("  EAST ") == Go("east")
+    assert parse_action("take key") == Take("key")
+    assert parse_action("take") == Unknown("take")
+    assert parse_action("i") == Inventory
+    assert parse_action("xyzzy") == Unknown("xyzzy")
+}
+
+test "movement follows exits" {
+    let g = play(new_game(), ["north"])
+    assert g.location == "library"
+    let g2 = play(g, ["north"])
+    assert g2.location == "library"
+    assert g2.moves == 2
+}
+
+test "vault is locked without the key" {
+    let g = play(new_game(), ["down"])
+    assert g.location == "hall"
+    assert !g.won
+    let s = step(new_game(), Go("down"))
+    assert contains(s.output, "locked")
+}
+
+test "take moves items from room to inventory" {
+    let g = play(new_game(), ["north", "take key"])
+    assert g.inventory == ["key"]
+    assert g.rooms["library"].items == ["book"]
+    let g2 = play(g, ["drop key"])
+    assert g2.inventory == []
+    assert g2.rooms["library"].items == ["book", "key"]
+}
+
+test "winning run" {
+    let g = play(new_game(), ["north", "take key", "south", "down"])
+    assert g.won
+    assert g.location == "vault"
+    assert g.moves == 4
+}
+
+test "unknown commands cost no move" {
+    let g = play(new_game(), ["dance", "look"])
+    assert g.moves == 1
+}

@@ -1,0 +1,157 @@
+// Tokenizer + recursive-descent parser/evaluator for arithmetic expressions.
+//
+//   expr   = term   (("+" | "-") term)*
+//   term   = factor (("*" | "/") factor)*
+//   factor = NUMBER | "-" factor | "(" expr ")"
+
+enum Token {
+    Num(Int)
+    Plus
+    Minus
+    Star
+    Slash
+    LParen
+    RParen
+}
+
+// A parse step: the value computed so far and the position of the next token.
+struct Step { value: Int, pos: Int }
+
+fn is_digit(c: Str) -> Bool { c >= "0" && c <= "9" }
+
+fn tokenize(text: Str) -> Result[List[Token], Str] {
+    let cs = chars(text)
+    var out: List[Token] = []
+    var i = 0
+    while i < len(cs) {
+        let c = cs[i]
+        if c == " " || c == "\t" {
+            i += 1
+        } else if is_digit(c) {
+            var j = i
+            while j < len(cs) && is_digit(cs[j]) {
+                j += 1
+            }
+            let n = parse_int(substr(text, i, j))?
+            out = push(out, Num(n))
+            i = j
+        } else {
+            let tok = match c {
+                "+" => Plus
+                "-" => Minus
+                "*" => Star
+                "/" => Slash
+                "(" => LParen
+                ")" => RParen
+                _ => return Err("unexpected character '{c}' at {i}")
+            }
+            out = push(out, tok)
+            i += 1
+        }
+    }
+    Ok(out)
+}
+
+fn parse_expr(toks: List[Token], start: Int) -> Result[Step, Str] {
+    let first = parse_term(toks, start)?
+    var value = first.value
+    var pos = first.pos
+    while pos < len(toks) && (toks[pos] == Plus || toks[pos] == Minus) {
+        let rhs = parse_term(toks, pos + 1)?
+        if toks[pos] == Plus {
+            value = value + rhs.value
+        } else {
+            value = value - rhs.value
+        }
+        pos = rhs.pos
+    }
+    Ok(Step(value: value, pos: pos))
+}
+
+fn parse_term(toks: List[Token], start: Int) -> Result[Step, Str] {
+    let first = parse_factor(toks, start)?
+    var value = first.value
+    var pos = first.pos
+    while pos < len(toks) && (toks[pos] == Star || toks[pos] == Slash) {
+        let rhs = parse_factor(toks, pos + 1)?
+        if toks[pos] == Star {
+            value = value * rhs.value
+        } else {
+            if rhs.value == 0 { return Err("division by zero") }
+            value = value / rhs.value
+        }
+        pos = rhs.pos
+    }
+    Ok(Step(value: value, pos: pos))
+}
+
+fn parse_factor(toks: List[Token], pos: Int) -> Result[Step, Str] {
+    if pos >= len(toks) { return Err("unexpected end of input") }
+    match toks[pos] {
+        Num(n) => Ok(Step(value: n, pos: pos + 1))
+        Minus => {
+            let inner = parse_factor(toks, pos + 1)?
+            Ok(Step(value: 0 - inner.value, pos: inner.pos))
+        }
+        LParen => {
+            let inner = parse_expr(toks, pos + 1)?
+            if inner.pos >= len(toks) || toks[inner.pos] != RParen {
+                return Err("expected ')'")
+            }
+            Ok(Step(value: inner.value, pos: inner.pos + 1))
+        }
+        _ => Err("unexpected token at position {pos}")
+    }
+}
+
+fn evaluate(text: Str) -> Result[Int, Str] {
+    let toks = tokenize(text)?
+    if len(toks) == 0 { return Err("empty expression") }
+    let step = parse_expr(toks, 0)?
+    if step.pos != len(toks) { return Err("unexpected token at position {step.pos}") }
+    Ok(step.value)
+}
+
+fn show(text: Str) -> Str {
+    match evaluate(text) {
+        Ok(v) => "{text} = {v}"
+        Err(e) => "{text} -> error: {e}"
+    }
+}
+
+fn main() ! io {
+    print(show("1 + 2 * 3"))
+    print(show("(1 + 2) * 3"))
+    print(show("10 / (5 - 5)"))
+    print(show("2 * (3 + 4"))
+    print(show("-(2 + 3) * 4"))
+}
+
+test "tokenize" {
+    assert tokenize("12+(3)") == Ok([Num(12), Plus, LParen, Num(3), RParen])
+    assert tokenize(" 1 * 2 ") == Ok([Num(1), Star, Num(2)])
+    assert is_err(tokenize("1 $ 2"))
+}
+
+test "precedence and associativity" {
+    assert evaluate("1 + 2 * 3") == Ok(7)
+    assert evaluate("2 * 3 + 1") == Ok(7)
+    assert evaluate("10 - 4 - 3") == Ok(3)
+    assert evaluate("100 / 10 / 5") == Ok(2)
+}
+
+test "parentheses and unary minus" {
+    assert evaluate("(1 + 2) * 3") == Ok(9)
+    assert evaluate("((7))") == Ok(7)
+    assert evaluate("-(2 + 3) * 4") == Ok(-20)
+    assert evaluate("2 - -3") == Ok(5)
+}
+
+test "errors" {
+    assert evaluate("1 / 0") == Err("division by zero")
+    assert evaluate("2 * (3 + 4") == Err("expected ')'")
+    assert evaluate("") == Err("empty expression")
+    assert evaluate("1 +") == Err("unexpected end of input")
+    assert evaluate("1 2") == Err("unexpected token at position 1")
+    assert evaluate("a") == Err("unexpected character 'a' at 0")
+}

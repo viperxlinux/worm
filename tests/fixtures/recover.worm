@@ -1,0 +1,21 @@
+// expect: E0001 E0101 E0001 E0101 E0002 E0101 E0002 E0101 E0002 E0101
+// Each damaged body costs one message; everything else is still checked.
+fn bad_char() -> Int { 1 @ }
+fn after_char() -> Int { "s" }
+fn bad_string() -> Str { "abc }
+fn after_string() -> Int { "x" }
+fn unclosed() -> Int {
+    let x = 1
+    if x > 0 {
+        return 1
+
+}
+fn after_unclosed() -> Int { true }
+test "broken test" { assert }
+}
+fn after_all() -> Int { "last" }
+fn main() ! io { print(after_unclosed() + after_all()) }
+fn indented_follows() -> Int {
+    let x = (1
+}
+  fn indented() -> Int { "still checked" }

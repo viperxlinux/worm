@@ -1,0 +1,21 @@
+// Programs can span files: `import` takes a path relative to this file.
+import "lib/vec2.worm"
+
+fn centroid(points: List[Vec2]) -> Vec2
+    requires len(points) > 0
+{
+    let sum = fold(points, Vec2(x: 0.0, y: 0.0), vec_add)
+    vec_scale(sum, 1.0 / to_float(len(points)))
+}
+
+fn main() ! io {
+    let pts = [Vec2(x: 0.0, y: 0.0), Vec2(x: 4.0, y: 0.0), Vec2(x: 2.0, y: 6.0)]
+    let c = centroid(pts)
+    print("centroid: {c.x}, {c.y}")
+    print("distance from origin: {vec_len(c)}")
+}
+
+test "centroid of a segment is its midpoint" {
+    let c = centroid([Vec2(x: 0.0, y: 0.0), Vec2(x: 2.0, y: 2.0)])
+    assert c == Vec2(x: 1.0, y: 1.0)
+}

@@ -1,0 +1,37 @@
+private struct Pair[T] { a: T, b: T }
+private enum Tree {
+    Leaf
+    Node(List[Tree], Pair[Int]),
+    Tip(Int)
+}
+struct Shared { n: Int }
+
+private fn depth(t: Tree) -> Int {
+    match t {
+        Leaf => 0
+        Tip(_) => 1
+        Node(kids, p) => 1 + fold(kids, p.a, fn(m, k) => max(m, depth(k)))
+    }
+}
+
+fn build() -> Int { depth(Node([Tip(1), Node([Leaf], Pair(a: 0, b: 0))], Pair(a: 0, b: 1))) }
+fn leak() -> Tree { Tip(7) }
+fn show_leak(t: Tree) -> Str { "{t}" }
+
+test "generic private types" {
+    assert build() == 2
+    let p = Pair(a: "x", b: "y")
+    assert "{p}" == "Pair(a: \"x\", b: \"y\")"
+    assert show_leak(leak()) == "Tip(7)"
+}
+test "private mismatch" {
+    let t = leak()
+    let n = match t {
+        Tip(k) if k > 100 => k
+        Leaf => 0
+        Node(_, _) => 1
+        Tip(k) if k < 0 => k
+        Tip(_) => 5
+    }
+    assert n == 5
+}

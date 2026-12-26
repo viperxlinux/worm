@@ -1,0 +1,234 @@
+// A todo-list manager driven by string commands.
+
+enum Status {
+    Pending
+    Done
+}
+
+enum Priority {
+    Low
+    Medium
+    High
+}
+
+struct Task {
+    id: Int,
+    title: Str,
+    priority: Priority,
+    status: Status,
+}
+
+struct State {
+    tasks: List[Task],
+    next_id: Int,
+}
+
+enum Command {
+    Add(Str, Priority)
+    MarkDone(Int)
+    Remove(Int)
+    ListAll
+}
+
+enum TodoError {
+    EmptyCommand
+    UnknownCommand(Str)
+    MissingArgument(Str)
+    BadId(Str)
+    NoSuchTask(Int)
+    AlreadyDone(Int)
+}
+
+fn empty_state() -> State {
+    State(tasks: [], next_id: 1)
+}
+
+fn describe_error(e: TodoError) -> Str {
+    match e {
+        EmptyCommand => "empty command"
+        UnknownCommand(name) => "unknown command '{name}'"
+        MissingArgument(name) => "command '{name}' needs an argument"
+        BadId(text) => "'{text}' is not a task id"
+        NoSuchTask(id) => "no task with id {id}"
+        AlreadyDone(id) => "task {id} is already done"
+    }
+}
+
+fn priority_name(p: Priority) -> Str {
+    match p {
+        Low => "low"
+        Medium => "medium"
+        High => "high"
+    }
+}
+
+// "add Buy milk !high" -> title "Buy milk", priority High
+fn split_priority(rest: Str) -> Command {
+    let words = split(rest, " ")
+    let last = words[len(words) - 1]
+    let head = join(slice(words, 0, len(words) - 1), " ").trim()
+    if len(words) > 1 && last == "!high" {
+        Add(head, High)
+    } else if len(words) > 1 && last == "!low" {
+        Add(head, Low)
+    } else {
+        Add(rest, Medium)
+    }
+}
+
+fn parse_id(name: Str, rest: Str) -> Result[Int, TodoError] {
+    if rest == "" { return Err(MissingArgument(name)) }
+    match parse_int(rest) {
+        Ok(n) => Ok(n)
+        Err(_) => Err(BadId(rest))
+    }
+}
+
+fn parse_command(line: Str) -> Result[Command, TodoError] {
+    let text = trim(line)
+    if text == "" { return Err(EmptyCommand) }
+    let words = split(text, " ")
+    let name = lower(words[0])
+    let rest = substr(text, len(words[0]), len(text)).trim()
+    match name {
+        "add" => {
+            if rest == "" { return Err(MissingArgument("add")) }
+            Ok(split_priority(rest))
+        }
+        "done" => {
+            let id = parse_id("done", rest)?
+            Ok(MarkDone(id))
+        }
+        "remove" => {
+            let id = parse_id("remove", rest)?
+            Ok(Remove(id))
+        }
+        "list" => Ok(ListAll)
+        other => Err(UnknownCommand(other))
+    }
+}
+
+fn find_task(state: State, id: Int) -> Option[Task] {
+    find(state.tasks, fn(t) => t.id == id)
+}
+
+fn apply(state: State, cmd: Command) -> Result[State, TodoError] {
+    match cmd {
+        Add(title, priority) => {
+            let task = Task(id: state.next_id, title: title, priority: priority, status: Pending)
+            Ok(State(tasks: push(state.tasks, task), next_id: state.next_id + 1))
+        }
+        MarkDone(id) => {
+            match find_task(state, id) {
+                None => Err(NoSuchTask(id))
+                Some(task) => {
+                    if task.status == Done { return Err(AlreadyDone(id)) }
+                    let tasks = map(state.tasks, fn(t) => if t.id == id {
+                        Task(id: t.id, title: t.title, priority: t.priority, status: Done)
+                    } else { t })
+                    Ok(State(tasks: tasks, next_id: state.next_id))
+                }
+            }
+        }
+        Remove(id) => {
+            if is_none(find_task(state, id)) { return Err(NoSuchTask(id)) }
+            Ok(State(tasks: filter(state.tasks, fn(t) => t.id != id), next_id: state.next_id))
+        }
+        ListAll => Ok(state)
+    }
+}
+
+fn execute(state: State, line: Str) -> Result[State, TodoError] {
+    let cmd = parse_command(line)?
+    apply(state, cmd)
+}
+
+fn render_task(t: Task) -> Str {
+    let mark = match t.status {
+        Pending => " "
+        Done => "x"
+    }
+    "[{mark}] {t.id}. {t.title} ({priority_name(t.priority)})"
+}
+
+fn render(state: State) -> Str {
+    if len(state.tasks) == 0 { return "(no tasks)" }
+    join(map(state.tasks, render_task), "\n")
+}
+
+fn main() ! io {
+    let script = [
+        "add Buy milk",
+        "add Write report !high",
+        "add Water plants !low",
+        "list",
+        "done 2",
+        "done 2",
+        "remove 1",
+        "remove 42",
+        "done abc",
+        "frobnicate",
+        "",
+        "list",
+    ]
+    var state = empty_state()
+    for line in script {
+        print("> {line}")
+        match execute(state, line) {
+            Ok(next) => {
+                state = next
+                if trim(line) == "list" { print(render(state)) }
+            }
+            Err(e) => print("error: {describe_error(e)}")
+        }
+    }
+    print("{len(state.tasks)} task(s) left")
+}
+
+test "add assigns increasing ids" {
+    let s1 = execute(empty_state(), "add Buy milk")
+    match s1 {
+        Ok(s) => {
+            assert len(s.tasks) == 1
+            assert s.tasks[0].id == 1
+            assert s.tasks[0].title == "Buy milk"
+            assert s.tasks[0].priority == Medium
+            assert s.next_id == 2
+        }
+        Err(_) => assert false
+    }
+}
+
+test "parse commands" {
+    assert parse_command("done 2") == Ok(MarkDone(2))
+    assert parse_command("  remove 1 ") == Ok(Remove(1))
+    assert parse_command("LIST") == Ok(ListAll)
+    assert parse_command("add Fix bug !high") == Ok(Add("Fix bug", High))
+}
+
+test "invalid commands give typed errors" {
+    assert parse_command("") == Err(EmptyCommand)
+    assert parse_command("fly away") == Err(UnknownCommand("fly"))
+    assert parse_command("done") == Err(MissingArgument("done"))
+    assert parse_command("done x") == Err(BadId("x"))
+    assert execute(empty_state(), "done 7") == Err(NoSuchTask(7))
+}
+
+test "state is not mutated by apply" {
+    let s0 = empty_state()
+    let s1 = unwrap_state(execute(s0, "add A"))
+    let s2 = unwrap_state(execute(s1, "done 1"))
+    assert s1.tasks[0].status == Pending
+    assert s2.tasks[0].status == Done
+    assert execute(s2, "done 1") == Err(AlreadyDone(1))
+    let s3 = unwrap_state(execute(s2, "remove 1"))
+    assert len(s3.tasks) == 0
+    assert render(s3) == "(no tasks)"
+}
+
+fn unwrap_state(r: Result[State, TodoError]) -> State {
+    match r {
+        Ok(s) => s
+        Err(e) => panic(describe_error(e))
+    }
+}

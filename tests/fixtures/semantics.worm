@@ -1,0 +1,110 @@
+// expect-test:
+// Behaviour that must not regress. Every test here passes.
+struct Acc { items: List[Int], total: Int }
+
+fn add(a: Acc, x: Int) -> Acc {
+    Acc(items: push(a.items, x), total: a.total + x)
+}
+
+fn fill(n: Int) -> List[Int] {
+    var xs: List[Int] = []
+    for i in range(0, n) {
+        xs = push(xs, i)
+    }
+    xs
+}
+
+fn first_even(xs: List[Int]) -> Option[Int] {
+    for x in xs {
+        if x % 2 == 0 { return Some(x) }
+    }
+    None
+}
+
+fn sum_opt(a: Option[Int], b: Option[Int]) -> Option[Int] {
+    Some(a? + b?)
+}
+
+fn values(n: Int) -> Int { n * 2 }
+
+test "push in a loop keeps earlier copies intact" {
+    var xs = [1]
+    let snapshot = xs
+    xs = push(xs, 2)
+    xs = xs.push(3)
+    assert snapshot == [1]
+    assert xs == [1, 2, 3]
+    assert len(fill(5000)) == 5000
+}
+
+test "assignment that reads the variable twice is not moved" {
+    var xs = [1, 2]
+    xs = push(xs, len(xs))
+    assert xs == [1, 2, 2]
+    xs = concat(xs, xs)
+    assert len(xs) == 6
+}
+
+test "struct update through a function" {
+    var a = Acc(items: [], total: 0)
+    a = add(a, 4)
+    a = add(a, 6)
+    assert a == Acc(items: [4, 6], total: 10)
+}
+
+test "nested places" {
+    var grid = [[0, 0], [0, 0]]
+    grid[1][0] = 7
+    assert grid == [[0, 0], [7, 0]]
+    var m: Map[Str, List[Int]] = Map()
+    m["a"] = [1]
+    m["a"][0] = 5
+    assert m["a"] == [5]
+}
+
+test "early return and ? on Option" {
+    assert first_even([1, 3, 4, 6]) == Some(4)
+    assert first_even([1]) == None
+    assert sum_opt(Some(1), Some(2)) == Some(3)
+    assert sum_opt(Some(1), None) == None
+}
+
+test "strings" {
+    let who = "Ana"
+    assert "hi {who}, {1 + 2} and {upper("x")}" == "hi Ana, 3 and X"
+    assert "a,b".split(",").join("-") == "a-b"
+    assert substr("héllo", 1, 3) == "él"
+    assert len("héllo") == 5
+    assert replace("aXbX", "X", "") == "ab"
+    assert "{[1, 2]} {Some("s")} {1.0} {2.5}" == "[1, 2] Some(\"s\") 1.0 2.5"
+}
+
+test "numbers" {
+    assert 7 / 2 == 3
+    assert -7 / 2 == -3
+    assert 7 % 3 == 1
+    assert to_int(2.9) == 2
+    assert to_float(3) / 2.0 == 1.5
+    assert min(3, 1) == 1
+    assert max("a", "b") == "b"
+    assert sqrt(16.0) == 4.0
+    assert 1 + 2 * 3 == 7
+    assert (1 + 2) * 3 == 9
+    assert !(1 < 2 && 2 < 1) || false
+}
+
+test "user functions may reuse built-in names" {
+    assert values(4) == 8
+}
+
+test "closures and higher-order functions" {
+    let k = 3
+    let scaled = map([1, 2], fn(x) => x * k)
+    assert scaled == [3, 6]
+    assert fold(["a", "b"], "", fn(acc, s) => acc + s) == "ab"
+    assert sort_by([3, 1, 2], fn(a, b) => a > b) == [3, 2, 1]
+    assert sort(["b", "a"]) == ["a", "b"]
+    let compose = fn(f: Fn(Int) -> Int, g: Fn(Int) -> Int) => fn(x: Int) => g(f(x))
+    let inc_then_double = compose(fn(x) => x + 1, fn(x) => x * 2)
+    assert inc_then_double(4) == 10
+}

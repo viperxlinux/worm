@@ -1,0 +1,269 @@
+// main.worm - runs sample Tiny programs and a scripted REPL session.
+import "eval.worm"
+
+struct Sample { name: Str, src: Str }
+
+fn samples() -> List[Sample] {
+    [
+        Sample(name: "arithmetic", src: "1 + 2 * 3 - 4 / 2"),
+        Sample(name: "comparison", src: "(10 - 3) * 2 >= 14"),
+        Sample(name: "let", src: "let x = 5 in let y = x * x in y - x"),
+        Sample(name: "conditional", src: "if 3 < 4 then 100 else 200"),
+        Sample(name: "closure", src: "let add = \\a -> \\b -> a + b in (add 3) 4"),
+        Sample(name: "higher-order", src: "let twice = \\f -> \\x -> f (f x) in twice (\\n -> n * n) 3"),
+        Sample(name: "factorial", src: "let fact = \\n -> if n <= 1 then 1 else n * fact (n - 1) in fact 20"),
+        Sample(name: "fibonacci", src: "let fib = \\n -> if n < 2 then n else fib (n - 1) + fib (n - 2) in fib 18"),
+        Sample(name: "gcd", src: "let gcd = \\a -> \\b -> if b == 0 then a else gcd b (a - a / b * b) in gcd 1071 462"),
+        Sample(name: "a function", src: "\\x -> x + 1"),
+        Sample(name: "unbound", src: "let x = 1 in x + y"),
+        Sample(name: "type mismatch", src: "1 + (2 < 3)"),
+        Sample(name: "div by zero", src: "let z = 0 in 10 / z"),
+        Sample(name: "overflow", src: "let fact = \\n -> if n <= 1 then 1 else n * fact (n - 1) in fact 30"),
+        Sample(name: "not callable", src: "let f = 3 in f 4"),
+        Sample(name: "lex error", src: "1 + @"),
+        Sample(name: "parse error", src: "let x = 1 x")
+    ]
+}
+
+// Samples for strings, `++`, `len` and positioned division errors. Kept apart
+// from `samples()` so the counts that the older tests check stay the same.
+fn string_samples() -> List[Sample] {
+    [
+        Sample(name: "concat", src: "\"tiny\" ++ \" \" ++ \"lang\""),
+        Sample(name: "len", src: "len (\"tiny\" ++ \"lang\") * 2"),
+        Sample(name: "string eq", src: "let s = \"ab\" in s ++ s == \"abab\""),
+        Sample(name: "repeat", src: "let rep = \\s -> \\n -> if n <= 0 then \"\" else s ++ rep s (n - 1) in rep \"ab\" 3"),
+        Sample(name: "len of Int", src: "len 42"),
+        Sample(name: "++ on Int", src: "\"n = \" ++ 1"),
+        Sample(name: "div position", src: "let n = len \"\" in 1 + 10 / n"),
+        Sample(name: "open string", src: "1 + \"abc")
+    ]
+}
+
+// One output line per sample, plus how many succeeded.
+fn run_samples(list: List[Sample]) -> (List[Str], Int)
+    ensures len(result_lines(result)) == len(list)
+{
+    var lines: List[Str] = []
+    var good = 0
+    for s in list {
+        let r = run_tiny(s.src)
+        if is_ok(r) { good += 1 }
+        lines = push(lines, "{pad_right(s.name, 14, " ")} {pad_right(s.src, 40, " ")} => {result_text(r)}")
+    }
+    (lines, good)
+}
+
+fn result_lines(r: (List[Str], Int)) -> List[Str] {
+    let (lines, _) = r
+    lines
+}
+
+// Counts results by kind: "Int", "Bool", "Function", "parse error", "runtime error".
+fn tally(list: List[Sample]) -> Map[Str, Int] {
+    var counts: Map[Str, Int] = Map()
+    for s in list {
+        let key = match run_tiny(s.src) {
+            Ok(v) => type_name(v)
+            Err(ParseFailed(_)) => "parse error"
+            Err(EvalFailed(_)) => "runtime error"
+        }
+        counts[key] = unwrap_or(get(counts, key), 0) + 1
+    }
+    counts
+}
+
+// ---------------------------------------------------------------- REPL
+
+struct Repl { env: Map[Str, Value], out: List[Str], ok: Int, failed: Int }
+
+fn repl_new() -> Repl {
+    Repl(env: Map(), out: [], ok: 0, failed: 0)
+}
+
+fn say(r: Repl, text: Str) -> Repl
+    ensures len(result.out) == len(r.out) + 1
+{
+    Repl(..r, out: push(r.out, text))
+}
+
+fn index_of(text: Str, ch: Str) -> Option[Int]
+    requires len(ch) == 1
+{
+    for (i, c) in enumerate(chars(text)) {
+        if c == ch { return Some(i) }
+    }
+    None
+}
+
+// "def NAME = EXPR" -> (NAME, EXPR)
+fn split_def(line: Str) -> Result[(Str, Str), Str]
+    requires starts_with(line, "def ")
+{
+    let rest = substr(line, 4, len(line))
+    let eq = ok_or(index_of(rest, "="), "usage: def NAME = EXPR")?
+    let name = trim(substr(rest, 0, eq))
+    if name == "" || !all(chars(name), fn(c) => is_alpha(c) || c == "_") {
+        return Err("'{name}' is not a valid name")
+    }
+    Ok((name, trim(substr(rest, eq + 1, len(rest)))))
+}
+
+fn bind(r: Repl, name: Str, v: Value) -> Repl {
+    let named = match v {
+        VClosure(c) => VClosure(Closure(..c, self_name: Some(name)))
+        other => other
+    }
+    Repl(..r, env: insert(r.env, name, named), ok: r.ok + 1).say("{name} = {show_value(named)}")
+}
+
+fn fail(r: Repl, message: Str) -> Repl {
+    Repl(..r, failed: r.failed + 1).say("error: {message}")
+}
+
+// Handles one input line: a blank line, a `:command`, a `def`, or an expression.
+fn repl_step(r: Repl, raw: Str) -> Repl {
+    let line = trim(raw)
+    if line == "" || starts_with(line, "#") { return r }
+    if line == ":env" {
+        let shown = map(entries(r.env), fn(kv) => {
+            let (k, v) = kv
+            "{k}={show_value(v)}"
+        })
+        return r.say(if len(shown) == 0 { "(empty)" } else { join(shown, ", ") })
+    }
+    if line == ":reset" { return Repl(..r, env: Map()).say("environment cleared") }
+    if starts_with(line, ":") { return r.fail("unknown command {line}") }
+    if starts_with(line, "def ") {
+        return match split_def(line) {
+            Err(msg) => r.fail(msg)
+            Ok((name, src)) => match eval_in(src, r.env) {
+                Ok(v) => r.bind(name, v)
+                Err(e) => r.fail(show_tiny_error(e))
+            }
+        }
+    }
+    match eval_in(line, r.env) {
+        Ok(v) => Repl(..r, env: insert(r.env, "it", v), ok: r.ok + 1).say(show_value(v))
+        Err(e) => r.fail(show_tiny_error(e))
+    }
+}
+
+fn run_repl(lines: List[Str]) -> Repl {
+    fold(lines, repl_new(), repl_step)
+}
+
+fn session() -> List[Str] {
+    [
+        "# a scripted session",
+        "def base = 10",
+        "def scale = \\n -> n * base",
+        "scale 4",
+        "it + 2",
+        "def count = \\n -> if n == 0 then 0 else 1 + count (n - 1)",
+        "count 50",
+        ":env",
+        "scale true",
+        "def 9x = 1",
+        ":what",
+        ":reset",
+        "base"
+    ]
+}
+
+fn main() ! io {
+    print("== samples ==")
+    let (lines, good) = run_samples(samples())
+    for l in lines { print(l) }
+    print("{good} of {len(lines)} samples evaluated without error")
+    for (kind, n) in entries(tally(samples())) {
+        print("  {pad_right(kind, 14, ".")} {n}")
+    }
+    print("")
+    print("== strings ==")
+    let (slines, sgood) = run_samples(string_samples())
+    for l in slines { print(l) }
+    print("{sgood} of {len(slines)} string samples evaluated without error")
+    print("")
+    print("== repl ==")
+    let r = run_repl(session())
+    for l in r.out { print("> " + l) }
+    print("{r.ok} ok, {r.failed} failed")
+}
+
+test "every sample produces a line" {
+    let (lines, good) = run_samples(samples())
+    assert len(lines) == 17
+    assert good == 10
+    assert ends_with(lines[0], "=> 5")
+}
+
+test "tally groups results in a Map" {
+    let t = tally(samples())
+    assert get(t, "Int") == Some(8)
+    assert t["Bool"] == 1
+    assert t["Function"] == 1
+    assert t["parse error"] == 2
+    assert t["runtime error"] == 5
+    assert keys(t) == ["Bool", "Function", "Int", "parse error", "runtime error"]
+}
+
+test "split_def" {
+    assert split_def("def x = 1 + 2") == Ok(("x", "1 + 2"))
+    assert split_def("def eq = \\a -> a == 1") == Ok(("eq", "\\a -> a == 1"))
+    assert split_def("def nothing") == Err("usage: def NAME = EXPR")
+    assert is_err(split_def("def 9x = 1"))
+}
+
+test "repl keeps definitions between lines" {
+    let r = run_repl(["def a = 2", "def b = a * 21", "b", "it + 1"])
+    assert r.out == ["a = 2", "b = 42", "42", "43"]
+    assert r.ok == 4 && r.failed == 0
+    assert get(r.env, "it") == Some(VInt(43))
+}
+
+test "repl definitions can be recursive and errors do not stop the session" {
+    let r = run_repl(["def down = \\n -> if n == 0 then 0 else down (n - 1)", "down 30", "nope", ":bad", "1 +", "7"])
+    assert r.ok == 3
+    assert r.failed == 3
+    assert r.out[1] == "0"
+    assert r.out[2] == "error: runtime error: unbound variable 'nope'"
+    assert r.out[3] == "error: unknown command :bad"
+    assert last(r.out) == Some("7")
+}
+
+test "repl commands" {
+    let r = run_repl(["", "  # comment", ":env", "def k = 1", "def t = true", ":env", ":reset", ":env"])
+    assert r.out == ["(empty)", "k = 1", "t = true", "k=1, t=true", "environment cleared", "(empty)"]
+}
+
+test "the scripted session" {
+    let r = run_repl(session())
+    assert r.failed == 4
+    assert r.out[2] == "40"
+    assert r.out[3] == "42"
+    assert r.out[5] == "50"
+}
+
+test "string samples" {
+    let (lines, good) = run_samples(string_samples())
+    assert good == 4
+    assert map(string_samples(), fn(s) => result_text(run_tiny(s.src))) == [
+        "\"tiny lang\"",
+        "16",
+        "true",
+        "\"ababab\"",
+        "runtime error: type mismatch in len: expected Str, found Int",
+        "runtime error: type mismatch in ++: expected Str, found Int",
+        "runtime error: division by zero at 1:26",
+        "lex error at 1:5: string literal is not closed"
+    ]
+    assert len(lines) == 8
+    assert get(tally(string_samples()), "Str") == Some(2)
+}
+
+test "repl works with strings and len" {
+    let r = run_repl(["def greet = \\name -> \"hi \" ++ name", "greet \"bob\"", "len (greet \"bob\")", "1 / 0"])
+    assert r.ok == 3
+    assert r.failed == 1
+}

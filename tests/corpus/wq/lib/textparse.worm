@@ -1,0 +1,217 @@
+// Parser for job files. One job per line:
+//
+//     name priority duration dep1,dep2,...
+//
+// The dependency list is optional, `#` starts a comment, blank lines are
+// skipped. Every problem is reported with its line number.
+
+import "job.worm"
+
+struct ParseError { line: Int, reason: Str }
+
+struct ParseOutcome { jobs: List[Job], errors: List[ParseError] }
+
+fn show_parse_error(e: ParseError) -> Str {
+    "line {e.line}: {e.reason}"
+}
+
+// One line of a job file; `Ok(None)` for a blank or comment-only line.
+fn parse_job_line(text: Str, line: Int) -> Result[Option[Job], ParseError] {
+    let parts = fields(strip_comment(text))
+    let n = len(parts)
+    if n == 0 {
+        return Ok(None)
+    }
+    if n < 3 {
+        return Err(bad(line, "expected 'name priority duration [deps]', got {n} field(s)"))
+    }
+    if n > 4 {
+        return Err(bad(line, "too many fields ({n}); separate dependencies with commas, not spaces"))
+    }
+    let name = parts[0]
+    if !is_name(name) {
+        return Err(bad(line, "invalid job name '{name}'"))
+    }
+    let priority = parse_number(parts[1], "priority", line)?
+    let duration = parse_number(parts[2], "duration", line)?
+    if duration < 1 {
+        return Err(bad(line, "duration must be at least 1, got {duration}"))
+    }
+    let deps = if n == 4 { parse_deps(parts[3], line)? } else { [] }
+    Ok(Some(Job(name: name, priority: priority, duration: duration, deps: deps, line: line)))
+}
+
+// Reads a whole file and keeps going after a bad line, so that every
+// problem can be reported at once. A job defined twice is an error.
+fn parse_jobs_lenient(text: Str) -> ParseOutcome
+    ensures len(result.jobs) + len(result.errors) <= len(split(text, "\n"))
+{
+    var jobs: List[Job] = []
+    var errors: List[ParseError] = []
+    var seen: Map[Str, Int] = Map()
+    for (i, raw) in enumerate(split(text, "\n")) {
+        match parse_job_line(raw, i + 1) {
+            Err(e) => errors = push(errors, e)
+            Ok(None) => continue
+            Ok(Some(j)) => {
+                match get(seen, j.name) {
+                    Some(earlier) => errors = push(errors, bad(j.line, "duplicate job '{j.name}' (first defined on line {earlier})"))
+                    None => {
+                        seen[j.name] = j.line
+                        jobs = push(jobs, j)
+                    }
+                }
+            }
+        }
+    }
+    ParseOutcome(jobs: jobs, errors: errors)
+}
+
+// Reads a whole file; stops at the first problem.
+fn parse_jobs(text: Str) -> Result[List[Job], ParseError] {
+    let outcome = parse_jobs_lenient(text)
+    match first(outcome.errors) {
+        Some(e) => Err(e)
+        None => Ok(outcome.jobs)
+    }
+}
+
+private fn bad(line: Int, reason: Str) -> ParseError {
+    ParseError(line: line, reason: reason)
+}
+
+private fn strip_comment(text: Str) -> Str {
+    match index_of(text, "#") {
+        Some(i) => substr(text, 0, i)
+        None => text
+    }
+}
+
+// Splits on any run of white space.
+private fn fields(text: Str) -> List[Str] {
+    var out: List[Str] = []
+    var current = ""
+    for c in chars(text) {
+        if is_space(c) {
+            if current != "" {
+                out = push(out, current)
+            }
+            current = ""
+        } else {
+            current = current + c
+        }
+    }
+    if current != "" {
+        out = push(out, current)
+    }
+    out
+}
+
+private fn is_name(s: Str) -> Bool {
+    s != "" && all(chars(s), fn(c) => is_alpha(c) || is_digit(c) || c == "_" || c == "-" || c == ".")
+}
+
+private fn parse_number(text: Str, what: Str, line: Int) -> Result[Int, ParseError] {
+    match parse_int(text) {
+        Ok(n) => Ok(n)
+        Err(_) => Err(bad(line, "{what} '{text}' is not an integer"))
+    }
+}
+
+private fn parse_deps(text: Str, line: Int) -> Result[List[Str], ParseError] {
+    var deps: List[Str] = []
+    for d in split(text, ",") {
+        if d == "" {
+            return Err(bad(line, "empty dependency name in '{text}'"))
+        }
+        if !is_name(d) {
+            return Err(bad(line, "invalid dependency name '{d}'"))
+        }
+        if any(deps, fn(x) => x == d) {
+            return Err(bad(line, "dependency '{d}' is listed twice"))
+        }
+        deps = push(deps, d)
+    }
+    Ok(deps)
+}
+
+private fn reason_of(text: Str) -> Str {
+    match parse_jobs(text) {
+        Ok(_) => "no error"
+        Err(e) => show_parse_error(e)
+    }
+}
+
+test "fields splits on runs of spaces and tabs" {
+    assert fields("  a \t b\tc  ") == ["a", "b", "c"]
+    assert fields("") == []
+    assert fields(" \t ") == []
+}
+
+test "a full line with dependencies" {
+    assert parse_job_line("build 5 10 fetch,configure", 7) == Ok(Some(Job(name: "build", priority: 5, duration: 10, deps: ["fetch", "configure"], line: 7)))
+}
+
+test "dependencies are optional" {
+    assert parse_job_line("fetch 1 3", 1) == Ok(Some(Job(name: "fetch", priority: 1, duration: 3, deps: [], line: 1)))
+}
+
+test "blank lines and comments give no job" {
+    assert parse_job_line("", 1) == Ok(None)
+    assert parse_job_line("   \t", 2) == Ok(None)
+    assert parse_job_line("# just a comment", 3) == Ok(None)
+    assert parse_job_line("   # indented comment", 4) == Ok(None)
+}
+
+test "a trailing comment is ignored" {
+    assert parse_job_line("fetch 1 3 # no deps here", 1) == Ok(Some(Job(name: "fetch", priority: 1, duration: 3, deps: [], line: 1)))
+    assert parse_job_line("b 1 3 a# glued", 2) == Ok(Some(Job(name: "b", priority: 1, duration: 3, deps: ["a"], line: 2)))
+}
+
+test "negative priority and Windows line ends are accepted" {
+    assert parse_jobs("a -3 1\r\nb +2 4 a\r\n") == Ok([Job(name: "a", priority: -3, duration: 1, deps: [], line: 1), Job(name: "b", priority: 2, duration: 4, deps: ["a"], line: 2)])
+}
+
+test "malformed: too few fields" {
+    assert parse_job_line("lonely", 4) == Err(ParseError(line: 4, reason: "expected 'name priority duration [deps]', got 1 field(s)"))
+    assert reason_of("a 1 1\nb 2") == "line 2: expected 'name priority duration [deps]', got 2 field(s)"
+}
+
+test "malformed: too many fields" {
+    assert reason_of("a 1 1 b, c") == "line 1: too many fields (5); separate dependencies with commas, not spaces"
+}
+
+test "malformed: numbers" {
+    assert reason_of("a high 1") == "line 1: priority 'high' is not an integer"
+    assert reason_of("\n\na 1 2.5") == "line 3: duration '2.5' is not an integer"
+    assert reason_of("a 1 0") == "line 1: duration must be at least 1, got 0"
+    assert reason_of("a 1 -4") == "line 1: duration must be at least 1, got -4"
+}
+
+test "malformed: names and dependency lists" {
+    assert reason_of("a/b 1 1") == "line 1: invalid job name 'a/b'"
+    assert reason_of("a 1 1 b,,c") == "line 1: empty dependency name in 'b,,c'"
+    assert reason_of("a 1 1 b,") == "line 1: empty dependency name in 'b,'"
+    assert reason_of("a 1 1 b,c!") == "line 1: invalid dependency name 'c!'"
+    assert reason_of("a 1 1 b,c,b") == "line 1: dependency 'b' is listed twice"
+}
+
+test "duplicate job names carry both line numbers" {
+    assert reason_of("a 1 1\n# gap\na 2 2") == "line 3: duplicate job 'a' (first defined on line 1)"
+}
+
+test "lenient parsing collects every error and keeps the good jobs" {
+    let outcome = parse_jobs_lenient("a 1 1\nbroken\nb 1 x\nc 2 2 a\na 9 9\n")
+    assert job_names(outcome.jobs) == ["a", "c"]
+    assert map(outcome.errors, fn(e) => e.line) == [2, 3, 5]
+}
+
+test "line numbers count comments and blank lines" {
+    let jobs = parse_jobs("# header\n\nx 1 1\n\n# more\ny 1 1 x\n")
+    assert map(unwrap_or(ok(jobs), []), fn(j) => j.line) == [3, 6]
+}
+
+test "format_job output parses back to the same job" {
+    let j = Job(name: "deploy", priority: 4, duration: 2, deps: ["build", "test"], line: 1)
+    assert parse_job_line(format_job(j), 1) == Ok(Some(j))
+}

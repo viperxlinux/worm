@@ -1,0 +1,285 @@
+// wq: a work-queue simulator for agent jobs.
+//
+//     worm run main.worm --allow io,env,fs:DIR -- FILE [WORKERS] [--dot | --list]
+//
+// Reads a job file, schedules it on WORKERS simulated workers (default 2)
+// and prints a report. `--dot` prints the dependency graph for Graphviz,
+// `--list` prints the jobs in canonical form.
+
+import "lib/job.worm"
+import "lib/textparse.worm"
+import "lib/sched.worm"
+
+enum Mode {
+    ModeReport
+    ModeDot
+    ModeList
+}
+
+struct Cli { path: Str, workers: Int, mode: Mode }
+
+fn usage() -> Str {
+    "usage: wq FILE [WORKERS] [--dot | --list]"
+}
+
+fn parse_cli(argv: List[Str]) -> Result[Cli, Str] {
+    var mode = ModeReport
+    var rest: List[Str] = []
+    for a in argv {
+        if a == "--dot" {
+            mode = ModeDot
+        } else if a == "--list" {
+            mode = ModeList
+        } else if starts_with(a, "--") {
+            return Err("unknown option '{a}'\n{usage()}")
+        } else {
+            rest = push(rest, a)
+        }
+    }
+    if len(rest) < 1 || len(rest) > 2 {
+        return Err(usage())
+    }
+    var workers = 2
+    if len(rest) == 2 {
+        match parse_int(rest[1]) {
+            Ok(n) if n >= 1 => workers = n
+            _ => return Err("worker count must be a positive integer, got '{rest[1]}'")
+        }
+    }
+    Ok(Cli(path: rest[0], workers: workers, mode: mode))
+}
+
+// Parses a job file; every bad line is reported as `path:line: reason`.
+fn load_jobs(path: Str, text: Str) -> Result[List[Job], Str] {
+    let outcome = parse_jobs_lenient(text)
+    if len(outcome.errors) == 0 {
+        Ok(outcome.jobs)
+    } else {
+        Err(join(map(outcome.errors, fn(e) => "{path}:{e.line}: {e.reason}"), "\n"))
+    }
+}
+
+// The lines `wq` prints for the report and `--dot` modes.
+fn render(cli: Cli, jobs: List[Job]) -> Result[List[Str], Str] {
+    match cli.mode {
+        ModeDot => Ok(render_dot(jobs))
+        ModeList => Ok(map(jobs, format_job))
+        ModeReport => {
+            let s = map_err(schedule(jobs, cli.workers), fn(e) => "{cli.path}: {describe_sched_error(e)}")?
+            Ok(render_report(cli.path, jobs, s))
+        }
+    }
+}
+
+// The dependency graph in Graphviz format, an edge from each dependency to
+// the job that needs it. Unknown dependencies are drawn dashed, the edges
+// of a dependency cycle red.
+fn render_dot(jobs: List[Job]) -> List[Str] {
+    var known: Map[Str, Bool] = Map()
+    for j in jobs {
+        known[j.name] = true
+    }
+    let cycle = unwrap_or(find_cycle(jobs), [])
+    var lines = ["digraph wq \{", "    rankdir=LR;", "    node [shape=box];"]
+    for j in jobs {
+        lines = push(lines, "    \"{j.name}\" [label=\"{j.name}\\np{j.priority} d{j.duration}\"];")
+    }
+    var ghosts: Map[Str, Bool] = Map()
+    for j in jobs {
+        for d in j.deps {
+            if !has(known, d) && !has(ghosts, d) {
+                ghosts[d] = true
+                lines = push(lines, "    \"{d}\" [style=dashed, color=red];")
+            }
+            let attrs = if on_cycle(cycle, j.name, d) { " [color=red]" } else { "" }
+            lines = push(lines, "    \"{d}\" -> \"{j.name}\"{attrs};")
+        }
+    }
+    push(lines, "\}")
+}
+
+fn render_report(title: Str, jobs: List[Job], s: Schedule) -> List[Str]
+    requires is_valid_schedule(jobs, s)
+    ensures len(result) == 9 + len(jobs) + s.workers
+{
+    let scale = max(1, (s.makespan + 63) / 64)
+    var keys: Map[Str, Str] = Map()
+    for (i, j) in enumerate(jobs) {
+        keys[j.name] = symbol(i)
+    }
+    var lines = ["wq report: {title}", "jobs: {len(jobs)}   workers: {s.workers}   total work: {total_work(jobs)}", "makespan: {s.makespan}   critical path: {critical_path(jobs)}", "", "timeline", "  key    t0    t1  worker  job"]
+    for slot in s.slots {
+        lines = push(lines, "  {keys[slot.job]}    {num(slot.t0, 5)} {num(slot.t1, 5)}  {pad_right("w{slot.worker}", 6, " ")}  {slot.job}")
+    }
+    lines = concat(lines, ["", "workers ({scale} time unit(s) per column)", "  id    busy   util"])
+    for (w, u) in enumerate(utilisation(s)) {
+        let share = pad_left(fmt_float(100.0 * u, 1), 5, " ")
+        lines = push(lines, "  {pad_right("w{w}", 4, " ")} {num(s.busy[w], 5)} {share}%  |{gantt_row(slots_of(s, w), keys, s.makespan, scale)}|")
+    }
+    lines
+}
+
+// Calls `f` on every element in order; has exactly the effects of `f`.
+fn each[T](xs: List[T], f: Fn(T) -> Unit ! e) ! e {
+    for x in xs {
+        f(x)
+    }
+}
+
+fn main() -> Result[Unit, Str] ! io, env, fs {
+    let cli = parse_cli(args())?
+    let text = map_err(read_file(cli.path), fn(e) => "cannot read {cli.path}: {e}")?
+    let jobs = load_jobs(cli.path, text)?
+    if cli.mode == ModeList {
+        for_each_job(jobs, fn(j) => print(format_job(j)))
+    } else {
+        each(render(cli, jobs)?, fn(line) => print(line))
+    }
+    Ok(())
+}
+
+private fn num(n: Int, width: Int) -> Str {
+    pad_left(str(n), width, " ")
+}
+
+// One character per job: a-z, then A-Z, then 0-9, then around again.
+private fn symbol(i: Int) -> Str
+    requires i >= 0
+    ensures len(result) == 1
+{
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let k = i % len(alphabet)
+    substr(alphabet, k, k + 1)
+}
+
+// True when `job` depending on `dep` is one of the steps of `cycle`.
+private fn on_cycle(cycle: List[Str], job: Str, dep: Str) -> Bool {
+    any(range(1, len(cycle)), fn(i) => cycle[i - 1] == job && cycle[i] == dep)
+}
+
+// A text bar for one worker: column k shows what runs at time k * scale.
+private fn gantt_row(slots: List[Slot], keys: Map[Str, Str], makespan: Int, scale: Int) -> Str
+    requires scale >= 1
+    requires makespan >= 0
+{
+    var cells: List[Str] = []
+    var t = 0
+    while t < makespan {
+        let at = t
+        cells = push(cells, match find(slots, fn(slot) => slot.t0 <= at && at < slot.t1) {
+            Some(slot) => unwrap_or(get(keys, slot.job), "?")
+            None => "."
+        })
+        t += scale
+    }
+    join(cells, "")
+}
+
+private fn lines_for(argv: List[Str], text: Str) -> Result[List[Str], Str] {
+    let cli = parse_cli(argv)?
+    render(cli, load_jobs(cli.path, text)?)
+}
+
+test "cli: file only defaults to two workers and the report" {
+    assert parse_cli(["jobs.wq"]) == Ok(Cli(path: "jobs.wq", workers: 2, mode: ModeReport))
+}
+
+test "cli: worker count and modes in any position" {
+    assert parse_cli(["jobs.wq", "4"]) == Ok(Cli(path: "jobs.wq", workers: 4, mode: ModeReport))
+    assert parse_cli(["--dot", "jobs.wq"]) == Ok(Cli(path: "jobs.wq", workers: 2, mode: ModeDot))
+    assert parse_cli(["jobs.wq", "3", "--list"]) == Ok(Cli(path: "jobs.wq", workers: 3, mode: ModeList))
+}
+
+test "cli: bad invocations" {
+    assert parse_cli([]) == Err(usage())
+    assert parse_cli(["a", "2", "c"]) == Err(usage())
+    assert parse_cli(["a", "0"]) == Err("worker count must be a positive integer, got '0'")
+    assert parse_cli(["a", "many"]) == Err("worker count must be a positive integer, got 'many'")
+    assert parse_cli(["a", "--fast"]) == Err("unknown option '--fast'\n{usage()}")
+}
+
+test "report for a small file, line by line" {
+    let got = lines_for(["t.wq", "2"], "a 1 2\nb 1 3 a\nc 5 4 a\nd 1 1 b,c\n")
+    let want = [
+        "wq report: t.wq",
+        "jobs: 4   workers: 2   total work: 10",
+        "makespan: 7   critical path: 7",
+        "",
+        "timeline",
+        "  key    t0    t1  worker  job",
+        "  a        0     2  w0      a",
+        "  c        2     6  w0      c",
+        "  b        2     5  w1      b",
+        "  d        6     7  w0      d",
+        "",
+        "workers (1 time unit(s) per column)",
+        "  id    busy   util",
+        "  w0       7 100.0%  |aaccccd|",
+        "  w1       3  42.9%  |..bbb..|"
+    ]
+    assert got == Ok(want)
+}
+
+test "gantt rows are scaled for a long schedule" {
+    let s = Slot(worker: 0, job: "x", t0: 100, t1: 300)
+    var keys: Map[Str, Str] = Map()
+    keys["x"] = "x"
+    assert gantt_row([s], keys, 400, 100) == ".xx."
+    assert gantt_row([], keys, 0, 1) == ""
+    let jobs = [job("long", 1, 640, []), job("after", 1, 640, ["long"])]
+    let lines = unwrap_or(ok(render(Cli(path: "p", workers: 1, mode: ModeReport), jobs)), [])
+    assert lines[9] == "workers (20 time unit(s) per column)"
+    assert ends_with(lines[11], "|{pad_left("", 32, "a")}{pad_left("", 32, "b")}|")
+}
+
+test "symbols wrap around after 62 jobs" {
+    assert map([0, 25, 26, 51, 52, 61, 62], symbol) == ["a", "z", "A", "Z", "0", "9", "a"]
+}
+
+test "parse errors are all reported with the file name" {
+    assert lines_for(["bad.wq"], "a 1 1\nb\nc 1 one\n") == Err("bad.wq:2: expected 'name priority duration [deps]', got 1 field(s)\nbad.wq:3: duration 'one' is not an integer")
+}
+
+test "scheduling errors stop the report" {
+    assert lines_for(["g.wq"], "a 1 1 b\nb 1 1 c\nc 1 1 a\n") == Err("g.wq: dependency cycle: a -> b -> c -> a")
+    assert lines_for(["g.wq"], "a 1 1 nope\n") == Err("g.wq: job 'a' depends on unknown job 'nope'")
+}
+
+test "dot output with a cycle and an unknown dependency" {
+    let got = lines_for(["g.wq", "--dot"], "a 1 1 b\nb 2 3 a,ghost\nc 1 1 a\n")
+    let want = [
+        "digraph wq \{",
+        "    rankdir=LR;",
+        "    node [shape=box];",
+        `    "a" [label="a\np1 d1"];`,
+        `    "b" [label="b\np2 d3"];`,
+        `    "c" [label="c\np1 d1"];`,
+        `    "b" -> "a" [color=red];`,
+        `    "a" -> "b" [color=red];`,
+        `    "ghost" [style=dashed, color=red];`,
+        `    "ghost" -> "b";`,
+        `    "a" -> "c";`,
+        "\}"
+    ]
+    assert got == Ok(want)
+}
+
+test "list mode prints the canonical form" {
+    assert lines_for(["x.wq", "--list"], "  b   2  3   a,c  # note\n\na 1 1\n") == Ok(["b 2 3 a,c", "a 1 1"])
+}
+
+test "render_report refuses a schedule that does not fit the jobs" fails R0004 {
+    let _ = render_report("x", [job("a", 1, 1, [])], Schedule(workers: 1, slots: [], makespan: 0, busy: [0]))
+}
+
+test "symbol refuses a negative index" fails R0004 {
+    let _ = symbol(-1)
+}
+
+test "sample file gives the checked-in report" ! fs {
+    let text = unwrap_or(ok(read_file("tests/corpus/wq/sample/jobs.wq")), "")
+    let want = unwrap_or(ok(read_file("tests/corpus/wq/sample/expected.txt")), "missing")
+    let got = unwrap_or(ok(lines_for(["sample/jobs.wq", "3"], text)), [])
+    assert len(got) == 29
+    assert join(got, "\n") + "\n" == want
+}

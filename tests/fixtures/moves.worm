@@ -1,0 +1,270 @@
+// expect-test:
+// Last-use moves must never be observable: every test here would see `()`
+// or a stale value if a variable were moved while something could still
+// read it.
+struct Box { items: List[Int], tag: Str }
+
+fn add(xs: List[Int], x: Int) -> List[Int] {
+    var ys = xs
+    ys = push(ys, x)
+    ys
+}
+
+fn grow(b: Box, x: Int) -> Box { Box(..b, items: push(b.items, x)) }
+
+fn grow_checked(b: Box, x: Int) -> Box
+    ensures len(result.items) == len(b.items) + 1
+{ Box(..b, items: push(b.items, x)) }
+
+fn total(xs: List[Int]) -> Int { fold(xs, 0, fn(a, b) => a + b) }
+
+fn idx(log: List[Int]) -> Int { len(log) }
+
+test "a list passed on at its last use is not copied, and callers keep theirs" {
+    var xs: List[Int] = []
+    for i in range(0, 50000) {
+        xs = add(xs, i)
+    }
+    assert len(xs) == 50000
+    let keep = xs
+    let more = add(xs, 7)
+    assert len(keep) == 50000 && len(more) == 50001
+}
+
+test "struct update moves the base and the replaced field" {
+    var b = Box(items: [], tag: "t")
+    for i in range(0, 50000) {
+        b = grow(b, i)
+    }
+    assert len(b.items) == 50000 && b.tag == "t"
+    let old = b
+    let new = grow_checked(b, 1)
+    assert len(old.items) == 50000 && len(new.items) == 50001
+}
+
+test "a variable used again in a later loop round is not moved" {
+    let base = [1, 2, 3]
+    var sum = 0
+    for _ in range(0, 3) {
+        sum += total(base)
+    }
+    var n = 0
+    while n < 2 {
+        n += 1
+        sum += total(base)
+    }
+    assert sum == 30
+}
+
+test "a variable declared inside a loop moves within one round" {
+    var out: List[Int] = []
+    for i in range(0, 3) {
+        let row = [i, i]
+        let longer = add(row, i)
+        out = push(out, len(longer))
+    }
+    assert out == [3, 3, 3]
+}
+
+test "lambdas keep what they captured" {
+    let xs = [1, 2, 3]
+    let f = fn() => len(xs)
+    let ys = add(xs, 4)
+    assert f() == 3 && len(ys) == 4
+    let zs = [5]
+    let g = fn(k: Int) => total(zs) + k
+    assert g(1) == 6 && g(2) == 7
+}
+
+test "the target of an assignment stays readable while the value is computed" {
+    var grid = [[0], [0]]
+    let log = [9]
+    grid[idx(log)] = add(log, 1)
+    assert grid == [[0], [9, 1]]
+    var m: Map[Str, List[Int]] = Map()
+    let key = "k"
+    m[key] = [len(key)]
+    assert m["k"] == [1]
+}
+
+test "branches and shadowing" {
+    let xs = [1]
+    let r = if len(xs) > 5 { add(xs, 1) } else { add(xs, 2) }
+    assert r == [1, 2]
+    let ys = [1]
+    let ys = add(ys, 2)
+    let ys = add(ys, 3)
+    assert ys == [1, 2, 3]
+    let t = [1]
+    let u = match len(t) {
+        1 => add(t, 10)
+        _ => t
+    }
+    assert u == [1, 10]
+    let s = "a"
+    let both = "{s}{s}"
+    assert both == "aa"
+    let p = (xs, xs)
+    assert p == ([1], [1])
+}
+
+fn pick(xs: List[Int]) -> List[Int] {
+    match Some(xs) {
+        Some(g) if len(if 1 < 2 { xs } else { g }) % 2 == 0 => g
+        Some(_) => xs
+        None => [0]
+    }
+}
+
+test "a guard never moves what a later arm reads" {
+    assert pick([4]) == [4]
+    assert pick([4, 5]) == [4, 5]
+}
+
+test "appending to a text is in place and keeps other holders intact" {
+    var s = ""
+    for i in range(0, 200000) {
+        s = s + "ab"
+    }
+    var t = ""
+    for i in range(0, 200000) {
+        t += str(i % 10)
+    }
+    let keep = t
+    t += "!"
+    var u = "x"
+    u += u
+    assert len(s) == 400000 && len(keep) == 200000 && len(t) == 200001 && u == "xx"
+}
+
+fn step(st: (List[Int], Int)) -> (List[Int], Int) {
+    let (a, n) = st
+    (push(a, n), n + 1)
+}
+
+fn bump(o: Option[List[Int]], x: Int) -> Option[List[Int]] {
+    match o {
+        Some(v) => Some(push(v, x))
+        None => None
+    }
+}
+
+test "state threaded through tuples, options and branches stays linear and correct" {
+    var st: (List[Int], Int) = ([], 0)
+    var o = Some([0])
+    var ys: List[Int] = []
+    for i in range(0, 50000) {
+        st = step(st)
+        o = bump(o, i)
+        ys = if i % 2 == 0 { add(ys, i) } else { ys }
+        let next = add(ys, len(ys))
+        ys = next
+    }
+    let (a, n) = st
+    assert len(a) == 50000 && n == 50000 && len(unwrap_or(o, [])) == 50001 && len(ys) == 75000
+}
+
+fn cnt(b: Box) -> Int { len(b.items) + len(b.tag) }
+fn u1(b: Box) -> Box { Box(..b, items: push(b.items, cnt(b))) }
+fn u2(b: Box) -> Box { Box(..b, items: add(b.items, 1), tag: str(cnt(b))) }
+fn u3(b: Box) -> Box { Box(..b, tag: str(cnt(b)), items: add(b.items, 1)) }
+fn u4(b: Box) -> Box { Box(..b, items: add(b.items, 1), tag: "{b}") }
+fn u5(b: Box) -> Box {
+    let items = push(b.items, len(b.items))
+    Box(..b, items: items)
+}
+fn u6(b: Box) -> Box { Box(items: push(b.items, len(b.items)), tag: b.tag + "!") }
+fn u7(b: Box) -> (List[Int], Box) { (b.items, b) }
+fn u8(b: Box) -> (Box, List[Int]) { (b, b.items) }
+
+test "fields move only when neither they nor the whole struct are read again" {
+    let b = Box(items: [1], tag: "t")
+    assert u1(b) == Box(items: [1, 2], tag: "t")
+    assert u2(b) == Box(items: [1, 1], tag: "2")
+    assert u3(b) == Box(items: [1, 1], tag: "2")
+    assert u4(b) == Box(items: [1, 1], tag: "Box(items: [1], tag: \"t\")")
+    assert u5(b) == Box(items: [1, 1], tag: "t")
+    assert u6(b) == Box(items: [1, 1], tag: "t!")
+    assert u7(b) == ([1], b) && u8(b) == (b, [1])
+    assert b == Box(items: [1], tag: "t")
+    var big = Box(items: [], tag: "")
+    for _ in range(0, 50000) {
+        big = u5(u6(big))
+    }
+    assert len(big.items) == 100000
+}
+
+struct Deep { a: Box, c: List[Int] }
+fn d1(d: Deep, x: Int) -> Deep { Deep(..d, a: Box(..d.a, items: push(d.a.items, x))) }
+fn d2(d: Deep) -> Deep { Deep(..d, a: Box(..d.a, tag: d.a.tag + "!"), c: concat(d.c, d.a.items)) }
+fn d3(d: Deep) -> (Box, Deep) { (d.a, Deep(..d, c: [])) }
+fn d4(d: Deep) -> (List[Int], Box, Str) { (d.a.items, d.a, d.a.tag) }
+fn d5(d: Deep) -> Deep {
+    var e = d
+    e.a.items = push(e.a.items, len(e.c))
+    let inner = e.a
+    e.a = Box(..inner, tag: "set")
+    e
+}
+
+test "nested fields move only when no part and no whole is read again" {
+    let d = Deep(a: Box(items: [1], tag: "t"), c: [9])
+    assert d1(d, 2) == Deep(a: Box(items: [1, 2], tag: "t"), c: [9])
+    assert d2(d) == Deep(a: Box(items: [1], tag: "t!"), c: [9, 1])
+    assert d3(d) == (Box(items: [1], tag: "t"), Deep(a: Box(items: [1], tag: "t"), c: []))
+    assert d4(d) == ([1], Box(items: [1], tag: "t"), "t")
+    assert d5(d) == Deep(a: Box(items: [1, 1], tag: "set"), c: [9])
+    assert d == Deep(a: Box(items: [1], tag: "t"), c: [9])
+    var big = Deep(a: Box(items: [], tag: ""), c: [])
+    for i in range(0, 100000) {
+        big = d1(big, i)
+    }
+    assert len(big.a.items) == 100000
+}
+
+struct Note { text: Str, n: Int }
+fn stamp(st: Note) -> Note { Note(..st, n: st.n + 1, text: st.text + "ab") }
+
+test "texts in fields, elements and interpolations grow in place without aliasing" {
+    var st = Note(text: "", n: 0)
+    let before = st
+    var parts = ["", ""]
+    var m: Map[Int, Str] = Map()
+    m[0] = ""
+    var s = ""
+    for i in range(0, 100000) {
+        st.text += "ab"
+        st.text = st.text + "c"
+        parts[i % 2] += "x"
+        m[0] += "y"
+        s = "{s}{i % 10}"
+    }
+    let keep = st.text
+    st.text += "!"
+    st.text += st.text
+    assert len(keep) == 300000 && len(st.text) == 600002 && before.text == ""
+    assert len(parts[0]) == 50000 && len(m[0]) == 100000 && len(s) == 100000
+    var w = Note(text: "a", n: 0)
+    while w.n < 50000 {
+        w = stamp(w)
+    }
+    assert len(w.text) == 100001
+}
+
+test "a computed index updates its element in place and only that element" {
+    var g: List[List[Int]] = [[], [], []]
+    let snapshot = g
+    for i in range(0, 150000) {
+        g[i % 3] = push(g[i % 3], i)
+    }
+    assert len(g[0]) == 50000 && g[1][0] == 1 && g[2][1] == 5 && snapshot == [[], [], []]
+    var k = 0
+    g[k + 1] = push(g[k + 1], if k == 0 {
+        k = 1
+        7
+    } else {
+        0
+    })
+    // The value is computed first (from `g[1]`), the target afterwards (`g[2]`).
+    assert len(g[1]) == 50000 && len(g[2]) == 50001 && g[2][50000] == 7 && g[2][0] == 1
+}

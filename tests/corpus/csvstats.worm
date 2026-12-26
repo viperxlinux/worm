@@ -1,0 +1,186 @@
+// csvstats: per-column min / max / mean for the numeric columns of a CSV file.
+// usage: worm run csvstats.worm --allow io,fs,env -- input.csv output.txt
+
+struct ColumnStats {
+    name: Str,
+    count: Int,
+    min: Float,
+    max: Float,
+    sum: Float,
+}
+
+struct Table {
+    header: List[Str],
+    rows: List[List[Str]],
+    bad_rows: List[Str],
+}
+
+enum CsvError {
+    Usage
+    CannotRead(Str, Str)
+    CannotWrite(Str, Str)
+    EmptyFile(Str)
+}
+
+fn describe(e: CsvError) -> Str {
+    match e {
+        Usage => "usage: csvstats INPUT.csv OUTPUT.txt"
+        CannotRead(path, why) => "cannot read {path}: {why}"
+        CannotWrite(path, why) => "cannot write {path}: {why}"
+        EmptyFile(path) => "{path} has no header row"
+    }
+}
+
+fn split_row(line: Str) -> List[Str] {
+    map(split(line, ","), trim)
+}
+
+// Rows whose field count differs from the header are collected in bad_rows.
+fn parse_table(text: Str) -> Option[Table] {
+    let lines = filter(map(split(text, "\n"), trim), fn(l) => l != "")
+    if len(lines) == 0 { return None }
+    let header = split_row(lines[0])
+    var rows: List[List[Str]] = []
+    var bad: List[Str] = []
+    for i in range(1, len(lines)) {
+        let fields = split_row(lines[i])
+        if len(fields) == len(header) {
+            rows = push(rows, fields)
+        } else {
+            bad = push(bad, "line {i + 1}: expected {len(header)} fields, got {len(fields)}")
+        }
+    }
+    Some(Table(header: header, rows: rows, bad_rows: bad))
+}
+
+// A column is numeric when every non-empty cell parses as a number
+// and there is at least one such cell.
+fn column_stats(table: Table, col: Int) -> Option[ColumnStats] {
+    var stats = ColumnStats(name: table.header[col], count: 0, min: 0.0, max: 0.0, sum: 0.0)
+    for row in table.rows {
+        let cell = row[col]
+        if cell == "" { continue }
+        match parse_float(cell) {
+            Err(_) => { return None }
+            Ok(v) => {
+                if stats.count == 0 {
+                    stats.min = v
+                    stats.max = v
+                } else {
+                    stats.min = min(stats.min, v)
+                    stats.max = max(stats.max, v)
+                }
+                stats.sum += v
+                stats.count += 1
+            }
+        }
+    }
+    if stats.count == 0 { None } else { Some(stats) }
+}
+
+fn mean(s: ColumnStats) -> Float
+    requires s.count > 0
+{
+    s.sum / to_float(s.count)
+}
+
+fn all_stats(table: Table) -> List[ColumnStats] {
+    var out: List[ColumnStats] = []
+    for col in range(0, len(table.header)) {
+        match column_stats(table, col) {
+            Some(s) => { out = push(out, s) }
+            None => {}
+        }
+    }
+    out
+}
+
+fn fmt(f: Float) -> Str {
+    str(round(f * 100.0) / 100.0)
+}
+
+fn report(table: Table) -> Str {
+    var lines = ["rows: {len(table.rows)}  skipped: {len(table.bad_rows)}"]
+    let stats = all_stats(table)
+    if len(stats) == 0 {
+        lines = push(lines, "no numeric columns")
+    }
+    for s in stats {
+        lines = push(lines, "{s.name}: n={s.count} min={fmt(s.min)} max={fmt(s.max)} mean={fmt(mean(s))}")
+    }
+    for b in table.bad_rows {
+        lines = push(lines, "skipped {b}")
+    }
+    join(lines, "\n") + "\n"
+}
+
+fn run() -> Result[Unit, CsvError] ! io, fs, env {
+    let argv = args()
+    if len(argv) != 2 { return Err(Usage) }
+    let input = argv[0]
+    let output = argv[1]
+    let text = match read_file(input) {
+        Ok(t) => t
+        Err(why) => { return Err(CannotRead(input, why)) }
+    }
+    let table = match parse_table(text) {
+        Some(t) => t
+        None => { return Err(EmptyFile(input)) }
+    }
+    let text_out = report(table)
+    print(text_out)
+    match write_file(output, text_out) {
+        Ok(_) => Ok(())
+        Err(why) => Err(CannotWrite(output, why))
+    }
+}
+
+fn main() -> Result[Unit, Str] ! io, fs, env {
+    match run() {
+        Ok(_) => Ok(())
+        Err(e) => {
+            print("error: {describe(e)}")
+            Err(describe(e))
+        }
+    }
+}
+
+fn sample() -> Table {
+    let text = "name,age,score\nann,30,7.5\nbob,40,8.5\nbroken,row\ncy,50,\n"
+    match parse_table(text) {
+        Some(t) => t
+        None => panic("sample must parse")
+    }
+}
+
+test "parse keeps good rows and reports bad ones" {
+    let t = sample()
+    assert t.header == ["name", "age", "score"]
+    assert len(t.rows) == 3
+    assert t.bad_rows == ["line 4: expected 3 fields, got 2"]
+}
+
+test "numeric columns only" {
+    let stats = all_stats(sample())
+    assert map(stats, fn(s) => s.name) == ["age", "score"]
+    assert stats[0].min == 30.0
+    assert stats[0].max == 50.0
+    assert mean(stats[0]) == 40.0
+    assert stats[1].count == 2
+    assert mean(stats[1]) == 8.0
+}
+
+test "empty input has no table" {
+    assert parse_table("") == None
+    assert parse_table("\n\n") == None
+}
+
+test "missing file is an error, not a crash" ! fs {
+    assert is_err(read_file("/tmp/claude-1000/s/508775955425/scratchpad/eval_b/does-not-exist.csv"))
+}
+
+test "report text" {
+    let r = report(sample())
+    assert starts_with(r, "rows: 3  skipped: 1\n")
+    assert contains(r, "age: n=3 min=30.0 max=50.0 mean=40.0")
+}

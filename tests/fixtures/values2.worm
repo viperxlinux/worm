@@ -1,0 +1,49 @@
+// expect-test:
+enum Tok { Num(Int), Word(Str), End }
+enum MyErr { Bad(Str), Other }
+enum Chain { Stop, Link(Int, Chain) }
+
+fn parse(s: Str) -> Result[Int, MyErr] {
+    Ok(parse_int(s).map_err(Bad)?)
+}
+
+fn deep(n: Int) -> Chain {
+    var c = Stop
+    for i in range(0, n) {
+        c = Link(i, c)
+    }
+    c
+}
+
+test "variant constructors are functions" {
+    assert map([1, 2], Num) == [Num(1), Num(2)]
+    let mk = Word
+    assert mk("a") == Word("a")
+    assert parse("x") != Ok(1)
+    assert parse("12") == Ok(12)
+}
+
+test "lambda parameters can unpack tuples" {
+    let pairs = [("a", 1), ("b", 2)]
+    assert pairs.map(fn((name, n)) => "{name}{n}") == ["a1", "b2"]
+    assert fold(pairs, 0, fn(acc, (_, n)) => acc + n) == 3
+    let m: Map[Str, Int] = Map()
+    assert entries(insert(m, "k", 5)).map(fn((k, v)) => k + str(v)) == ["k5"]
+}
+
+test "ok drops the error" {
+    assert ok(parse_int("4")) == Some(4)
+    assert unwrap_or(ok(parse_int("x")), 7) == 7
+}
+
+test "printing deep values is linear" {
+    assert len(str(deep(150000))) > 150000
+}
+
+test "sort is total even with NaN" {
+    let nan = 0.0 / 0.0
+    let s = sort([2.0, nan, 1.0])
+    assert s[0] == 1.0
+    assert s[1] == 2.0
+    assert str(()) == "()"
+}

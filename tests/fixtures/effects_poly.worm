@@ -1,0 +1,41 @@
+// expect: E0301 E0101 E0302 E0302 E0101 E0301
+fn each[T](xs: List[T], f: Fn(T) -> Unit ! e) ! e {
+    for x in xs { f(x) }
+}
+
+fn twice(f: Fn(Int) -> Int ! e, x: Int) -> Int ! e { f(f(x)) }
+
+fn shout(s: Str) ! io { print(upper(s)) }
+
+fn ok_pure() -> Int { twice(fn(x) => x + 1, 1) }
+
+fn ok_io() ! io {
+    each(["a", "b"], shout)
+    let _ = map([1, 2], fn(x) => {
+        print(x)
+        x
+    })
+}
+
+// 1: an effect arrives through the variable
+fn leak() { each(["a"], shout) }
+
+// 2: the variable is rigid inside the function
+fn force(f: Fn(Int) -> Int ! e) -> Int ! e {
+    let pure_only: Fn(Int) -> Int = f
+    pure_only(1)
+}
+
+// 3, 4: variables belong to signatures and must come from a parameter
+struct Holder { f: Fn(Int) -> Int ! e }
+fn nothing() ! e { }
+
+// 5: a callee cannot be given more than it promises to accept
+fn needs_pure(f: Fn(Int) -> Int) -> Int { f(1) }
+fn pass_on(f: Fn(Int) -> Int ! e) -> Int ! e { needs_pure(f) }
+
+// 6: map with an effectful callback has that effect
+fn quiet_map() -> List[Int] { map([1], fn(x) => {
+    print(x)
+    x
+}) }

@@ -1,0 +1,104 @@
+// Reverse Polish notation calculator over Int.
+
+enum RpnError {
+    EmptyStack(Str)
+    DivisionByZero
+    UnknownToken(Str)
+    EmptyInput
+    LeftOver(Int)
+}
+
+fn describe(e: RpnError) -> Str {
+    match e {
+        EmptyStack(op) => "not enough operands for '{op}'"
+        DivisionByZero => "division by zero"
+        UnknownToken(t) => "unknown token '{t}'"
+        EmptyInput => "empty expression"
+        LeftOver(n) => "{n} values left on the stack"
+    }
+}
+
+fn is_operator(tok: Str) -> Bool {
+    tok == "+" || tok == "-" || tok == "*" || tok == "/"
+}
+
+fn apply(op: Str, a: Int, b: Int) -> Result[Int, RpnError] {
+    match op {
+        "+" => Ok(a + b)
+        "-" => Ok(a - b)
+        "*" => Ok(a * b)
+        "/" => if b == 0 { Err(DivisionByZero) } else { Ok(a / b) }
+        _ => Err(UnknownToken(op))
+    }
+}
+
+fn eval_rpn(text: Str) -> Result[Int, RpnError] {
+    let tokens = filter(split(trim(text), " "), fn(t) => len(t) > 0)
+    if len(tokens) == 0 { return Err(EmptyInput) }
+    var stack: List[Int] = []
+    for tok in tokens {
+        if is_operator(tok) {
+            let n = len(stack)
+            if n < 2 { return Err(EmptyStack(tok)) }
+            let a = stack[n - 2]
+            let b = stack[n - 1]
+            stack = slice(stack, 0, n - 2)
+            let r = apply(tok, a, b)?
+            stack = push(stack, r)
+        } else {
+            match parse_int(tok) {
+                Ok(v) => { stack = push(stack, v) }
+                Err(_) => { return Err(UnknownToken(tok)) }
+            }
+        }
+    }
+    if len(stack) != 1 { return Err(LeftOver(len(stack))) }
+    Ok(stack[0])
+}
+
+fn show(text: Str) -> Str {
+    match eval_rpn(text) {
+        Ok(v) => "{text} = {v}"
+        Err(e) => "{text} -> error: {describe(e)}"
+    }
+}
+
+fn main() ! io {
+    print(show("3 4 + 2 *"))
+    print(show("5 1 2 + 4 * + 3 -"))
+    print(show("1 0 /"))
+    print(show("1 +"))
+    print(show("2 x *"))
+}
+
+test "basic arithmetic" {
+    assert eval_rpn("3 4 +") == Ok(7)
+    assert eval_rpn("3 4 + 2 *") == Ok(14)
+    assert eval_rpn("5 1 2 + 4 * + 3 -") == Ok(14)
+    assert eval_rpn("7 2 /") == Ok(3)
+    assert eval_rpn("  42  ") == Ok(42)
+}
+
+test "negative numbers" {
+    assert eval_rpn("-3 4 +") == Ok(1)
+    assert eval_rpn("3 4 -") == Ok(-1)
+}
+
+test "empty stack" {
+    assert eval_rpn("+") == Err(EmptyStack("+"))
+    assert eval_rpn("1 *") == Err(EmptyStack("*"))
+}
+
+test "division by zero" {
+    assert eval_rpn("1 0 /") == Err(DivisionByZero)
+}
+
+test "unknown token" {
+    assert eval_rpn("1 foo +") == Err(UnknownToken("foo"))
+}
+
+test "empty input and leftovers" {
+    assert eval_rpn("") == Err(EmptyInput)
+    assert eval_rpn("1 2 3 +") == Err(LeftOver(2))
+    assert describe(DivisionByZero) == "division by zero"
+}

@@ -1,0 +1,83 @@
+// Top-N most frequent words in a text.
+
+struct WordCount { word: Str, count: Int }
+
+fn is_word_char(c: Str) -> Bool {
+    (c >= "a" && c <= "z") || (c >= "0" && c <= "9") || c == "'"
+}
+
+// Split text into lowercase words; anything that is not a letter, digit or
+// apostrophe separates words.
+fn words(text: Str) -> List[Str] {
+    var out: List[Str] = []
+    var current = ""
+    for c in chars(lower(text)) {
+        if is_word_char(c) {
+            current = current + c
+        } else {
+            if len(current) > 0 {
+                out = push(out, current)
+                current = ""
+            }
+        }
+    }
+    if len(current) > 0 {
+        out = push(out, current)
+    }
+    out
+}
+
+fn count_words(ws: List[Str]) -> Map[Str, Int] {
+    var m: Map[Str, Int] = Map()
+    for w in ws {
+        m[w] = unwrap_or(get(m, w), 0) + 1
+    }
+    m
+}
+
+fn top_n(text: Str, n: Int) -> List[WordCount]
+    requires n >= 0
+    ensures len(result) <= n
+{
+    let counts = count_words(words(text))
+    var entries: List[WordCount] = []
+    for k in keys(counts) {
+        entries = push(entries, WordCount(word: k, count: counts[k]))
+    }
+    let sorted = sort_by(entries, fn(a, b) =>
+        a.count > b.count || (a.count == b.count && a.word < b.word))
+    slice(sorted, 0, min(n, len(sorted)))
+}
+
+fn main() ! io {
+    let text = "the quick brown fox jumps over the lazy dog. The dog barks; the fox runs."
+    for wc in top_n(text, 3) {
+        print("{wc.word}: {wc.count}")
+    }
+}
+
+test "words splits on punctuation and lowercases" {
+    assert words("Hello, World! hello") == ["hello", "world", "hello"]
+    assert words("") == []
+    assert words("  ...  ") == []
+}
+
+test "top_n orders by count then alphabetically" {
+    let top = top_n("b a c a b d", 3)
+    assert len(top) == 3
+    assert top[0] == WordCount(word: "a", count: 2)
+    assert top[1] == WordCount(word: "b", count: 2)
+    assert top[2] == WordCount(word: "c", count: 1)
+}
+
+test "top_n with n larger than vocabulary" {
+    let top = top_n("x y x", 10)
+    assert len(top) == 2
+    assert top[0].word == "x"
+    assert top[0].count == 2
+}
+
+test "top_n zero and empty text" {
+    assert len(top_n("a b c", 0)) == 0
+    assert len(top_n("", 5)) == 0
+}

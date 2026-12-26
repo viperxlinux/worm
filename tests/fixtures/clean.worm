@@ -1,0 +1,46 @@
+// expect:
+// Newline handling: continuation lines, chained calls, trailing commas.
+struct P {
+    x: Int,
+    y: Int,
+}
+
+fn sum(a: Int, b: Int) -> Int {
+    a +
+        b
+}
+
+fn chain(s: Str) -> Int {
+    s
+        .trim()
+        .len()
+}
+
+fn pick(o: Option[Int]) -> Int {
+    let v = match o {
+        Some(n) => n,
+        None => { return -1 }
+    }
+    if v > 10 { 10 }
+    else if v < 0 { 0 }
+    else { v }
+}
+
+fn build() -> P {
+    P(
+        x: sum(1, 2),
+        y: chain("  abc "),
+    )
+}
+
+test "all" {
+    assert build() == P(x: 3, y: 3)
+    assert pick(Some(50)) == 10
+    assert pick(None) == -1
+    assert -1 + 2 == 1
+    var xs = [1, 2, 3]
+    xs[0] = 10
+    xs = xs.push(4)
+    assert xs == [10, 2, 3, 4]
+    assert "a\{b\}" == "a" + "\{" + "b\}"
+}

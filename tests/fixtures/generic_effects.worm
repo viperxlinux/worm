@@ -1,0 +1,51 @@
+// expect-test:
+// A generic value is built as the type its context asks for, so a pure
+// function can still be stored where an effectful one is meant.
+struct Cell[T] { v: T }
+enum Slot[T] { Full(T), Empty }
+
+fn quiet(x: Int) -> Int { x }
+fn loud(x: Int) -> Int ! io {
+    print("loud {x}")
+    x + 1
+}
+fn run(c: Cell[Fn(Int) -> Int ! io]) -> Int ! io { c.v(1) }
+fn open(s: Slot[Fn(Int) -> Int ! io]) -> Int ! io {
+    match s {
+        Full(f) => f(5)
+        Empty => 0
+    }
+}
+
+test "pure functions fit into generic values built for effectful ones" ! io {
+    let a: Cell[Fn(Int) -> Int ! io] = Cell(v: quiet)
+    assert run(a) == 1 && run(Cell(v: quiet)) == 1 && run(Cell(v: loud)) == 2
+    var cs: List[Cell[Fn(Int) -> Int ! io]] = [Cell(v: loud)]
+    cs = push(cs, Cell(v: quiet))
+    let o: Option[Cell[Fn(Int) -> Int ! io]] = Some(Cell(v: quiet))
+    assert len(cs) == 2 && is_some(o)
+    assert open(Full(quiet)) == 5 && open(Full(loud)) == 6 && open(Empty) == 0
+    let r: Result[Slot[Fn(Int) -> Int ! io], Str] = Ok(Full(quiet))
+    assert is_ok(r)
+}
+
+struct Step[T] { name: Str, run: T }
+struct Twice[T] { f: Fn(Fn(T) -> Int) -> Int }
+
+fn with_one(k: Fn(Fn(Int) -> Int) -> Int) -> Int { k(quiet) }
+
+test "a type parameter that is only read out may differ in effects" ! io {
+    let ioc = Cell(v: loud)
+    let mixed = [ioc, Cell(v: quiet)]
+    let steps = [Step(name: "a", run: quiet), Step(name: "b", run: loud)]
+    let pick = if len(mixed) > 5 { ioc } else { Cell(v: quiet) }
+    assert mixed[1].v(3) == 3 && (steps[1].run)(1) == 2 && pick.v(9) == 9
+    var total = 0
+    for s in steps {
+        total += (s.run)(10)
+    }
+    assert total == 21
+    // Twice reads T only through a callback of a callback: still read-only.
+    let t = [Twice(f: fn(k: Fn(Fn(Int) -> Int ! io) -> Int) => 1), Twice(f: with_one)]
+    assert len(t) == 2
+}

@@ -1,0 +1,5 @@
+deposit 50 -> balance 150
+withdraw 30 -> balance 120
+withdraw 500 -> refused: insufficient funds, short by 380
+steal 1 -> refused: bad command: unknown verb steal
+deposit x -> refused: bad command: cannot parse "x" as Int

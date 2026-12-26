@@ -1,0 +1,14 @@
+Item,Qty,Unit price,Total,Share %
+Tea,12,2.5,=B2*C2,"=ROUND(D2/$D$8*100,1)"
+Coffee,8,4.75,=B3*C3,"=ROUND(D3/$D$8*100,1)"
+"Cake, large",2,18,=B4*C4,"=ROUND(D4/$D$8*100,1)"
+Napkins,100,0.02,=B5*C5,"=ROUND(D5/$D$8*100,1)"
+"Mugs ""classic""",6,7.2,=B6*C6,"=ROUND(D6/$D$8*100,1)"
+
+Sum,=SUM(B2:B6),,=SUM(D2:D6),=SUM(E2:E6)
+Average,=AVG(B2:B6),=AVG(C2:C6),=AVG(D2:D6),=-(E8-100)
+Largest,=MAX(B2:B6),=MAX(C2:C6),=MAX(D2:D6),"=IF(D8>150,""over budget"",""ok"")"
+Smallest,=MIN(B2:B6),=MIN(C2:C6),=MIN(D2:D6),=D10>=D11
+Misc,"=UPPER(CONCAT(A2,""+"",A3))",=LEN(A4),=ABS(C2-C3),=COUNT(A1:E6)
+Errors,=1/0,=NOPE(1),"=""x""+1",=A0
+Cycle,=C14+1,=D14*2,=B14,=(1+2

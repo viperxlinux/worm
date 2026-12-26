@@ -1,0 +1,314 @@
+// Text table rendering and CSV export / import for sheets.
+
+import "cell.worm"
+import "sheet.worm"
+
+// A rectangle of cells, corners included.
+struct Region { top_left: Int, bottom_right: Int }
+
+struct CsvError { line: Int, reason: Str }
+
+// The region between two named corner cells, e.g. `region("A1", "C4")`.
+fn region(from: Str, to: Str) -> Region
+    requires is_some(cell_from_name(from)) && is_some(cell_from_name(to))
+    ensures is_ordered(result)
+{
+    match (cell_from_name(from), cell_from_name(to)) {
+        (Some(a), Some(b)) => {
+            let top_left = cell_key(min(key_col(a), key_col(b)), min(key_row(a), key_row(b)))
+            let bottom_right = cell_key(max(key_col(a), key_col(b)), max(key_row(a), key_row(b)))
+            Region(top_left: top_left, bottom_right: bottom_right)
+        }
+        (_, _) => Region(top_left: 0, bottom_right: 0)
+    }
+}
+
+// The smallest region from A1 that holds every non-empty cell (at least A1).
+fn whole_sheet(sheet: Sheet) -> Region
+    ensures is_ordered(result) && result.top_left == 0
+{
+    let (cols, rows) = used_size(sheet)
+    Region(top_left: 0, bottom_right: cell_key(max(cols, 1) - 1, max(rows, 1) - 1))
+}
+
+fn is_ordered(r: Region) -> Bool {
+    valid_key(r.top_left) && valid_key(r.bottom_right) && key_col(r.top_left) <= key_col(r.bottom_right) && key_row(r.top_left) <= key_row(r.bottom_right)
+}
+
+// The region as an aligned text table with column letters and row numbers.
+// Numbers are right-aligned with `decimals` decimals, everything else is
+// left-aligned. Lines are separated by "\n"; there is no final newline.
+fn render_table(sheet: Sheet, r: Region, decimals: Int) -> Str
+    requires is_ordered(r)
+    requires decimals >= 0 && decimals <= 15
+{
+    let cols = region_cols(r)
+    let rows = region_rows(r)
+    let grid = map(rows, fn(row) => map(cols, fn(col) => shown_cell(value_at(sheet, cell_key(col, row)), decimals)))
+    let widths = column_widths(map(cols, col_name), grid)
+    let gutter = len(str(key_row(r.bottom_right) + 1))
+    let header = table_line(pad_left("", gutter, " "), zip(map(cols, fn(col) => Shown(text: col_name(col), right: false)), widths))
+    let rule = join(concat([pad_left("", gutter + 1, "-")], map(widths, fn(w) => pad_left("", w + 2, "-"))), "+") + "+"
+    let body = map(zip(rows, grid), fn((row, cells)) => table_line(pad_left(str(row + 1), gutter, " "), zip(cells, widths)))
+    join(concat([header, rule], body), "\n")
+}
+
+// The raw cell texts (formulas, not values) of a region as CSV, one line per
+// row, each ended by "\n".
+fn export_csv(sheet: Sheet, r: Region) -> Str
+    requires is_ordered(r)
+{
+    let cols = region_cols(r)
+    let lines = map(region_rows(r), fn(row) => csv_line(map(cols, fn(col) => raw_at(sheet, cell_key(col, row)))))
+    join(map(lines, fn(line) => line + "\n"), "")
+}
+
+// The computed values of a region as CSV (numbers with `decimals` decimals).
+fn export_values_csv(sheet: Sheet, r: Region, decimals: Int) -> Str
+    requires is_ordered(r)
+    requires decimals >= 0 && decimals <= 15
+{
+    let cols = region_cols(r)
+    let lines = map(region_rows(r), fn(row) => csv_line(map(cols, fn(col) => shown_cell(value_at(sheet, cell_key(col, row)), decimals).text)))
+    join(map(lines, fn(line) => line + "\n"), "")
+}
+
+// One CSV line (without the newline) from field texts.
+fn csv_line(fields: List[Str]) -> Str { join(map(fields, csv_field), ",") }
+
+// A field, quoted when it holds a comma, a quote, a line break or outer spaces.
+fn csv_field(text: Str) -> Str {
+    if contains(text, ",") || contains(text, "\"") || contains(text, "\n") || contains(text, "\r") || trim(text) != text {
+        "\"" + replace(text, "\"", "\"\"") + "\""
+    } else {
+        text
+    }
+}
+
+// CSV text -> rows of fields. Fields may be quoted; inside quotes a doubled
+// quote is one quote, and commas and line breaks are ordinary characters.
+fn parse_csv(text: Str) -> Result[List[List[Str]], CsvError] {
+    var state = CsvState(rows: [], row: [], field: [], mode: Plain, line: 1, opened: 0)
+    for c in chars(text) {
+        state = csv_step(state, c)?
+    }
+    match state.mode {
+        Quoted => Err(CsvError(line: state.opened, reason: "quoted field is never closed"))
+        Closing => Ok(end_row(state).rows)
+        Plain => Ok(if len(state.row) > 0 || len(state.field) > 0 { end_row(state).rows } else { state.rows })
+    }
+}
+
+// A sheet from CSV text: row 1 of the text is row 1 of the sheet.
+fn import_csv(text: Str) -> Result[Sheet, CsvError] {
+    var sheet = new_sheet()
+    for (row, fields) in enumerate(parse_csv(text)?) {
+        if len(fields) > max_cols() {
+            return Err(CsvError(line: row + 1, reason: "row {row + 1} has {len(fields)} fields, the limit is {max_cols()}"))
+        }
+        if row >= max_rows() {
+            return Err(CsvError(line: row + 1, reason: "more than {max_rows()} rows"))
+        }
+        sheet = put_row(sheet, row, fields)
+    }
+    Ok(recalc(sheet))
+}
+
+// ---- table helpers ---------------------------------------------------
+
+// A cell as it appears in a table: its text and whether it is right-aligned.
+private struct Shown { text: Str, right: Bool }
+
+private fn shown_cell(v: Value, decimals: Int) -> Shown {
+    match v {
+        NumV(n) => Shown(text: fmt_float(n, decimals), right: true)
+        other => Shown(text: value_text(other), right: false)
+    }
+}
+
+private fn region_cols(r: Region) -> List[Int] { range(key_col(r.top_left), key_col(r.bottom_right) + 1) }
+
+private fn region_rows(r: Region) -> List[Int] { range(key_row(r.top_left), key_row(r.bottom_right) + 1) }
+
+// Width of each column: the widest of its header and its cells.
+private fn column_widths(headers: List[Str], grid: List[List[Shown]]) -> List[Int]
+    ensures len(result) == len(headers)
+{
+    fold(grid, map(headers, fn(h) => len(h)), fn(widths, cells) => map(zip(widths, cells), fn((w, cell)) => max(w, len(cell.text))))
+}
+
+private fn aligned(cell: Shown, width: Int) -> Str {
+    if cell.right { pad_left(cell.text, width, " ") } else { pad_right(cell.text, width, " ") }
+}
+
+private fn table_line(label: Str, cells: List[(Shown, Int)]) -> Str {
+    join(concat([label + " "], map(cells, fn((cell, width)) => " " + aligned(cell, width) + " ")), "|") + "|"
+}
+
+// ---- CSV helpers -----------------------------------------------------
+
+private enum CsvMode {
+    // Outside quotes.
+    Plain
+    // Inside a quoted field.
+    Quoted
+    // Just after a quote inside a quoted field: it either closes the field
+    // or is the first half of a doubled quote.
+    Closing
+}
+
+private struct CsvState {
+    rows: List[List[Str]],
+    row: List[Str],
+    // Characters of the field being read.
+    field: List[Str],
+    mode: CsvMode,
+    line: Int,
+    // Line on which the current quoted field began.
+    opened: Int
+}
+
+private fn csv_step(state: CsvState, c: Str) -> Result[CsvState, CsvError] {
+    match (state.mode, c) {
+        (Quoted, "\"") => Ok(CsvState(..state, mode: Closing))
+        (Quoted, "\n") => Ok(CsvState(..state, field: push(state.field, c), line: state.line + 1))
+        (Quoted, _) => Ok(CsvState(..state, field: push(state.field, c)))
+        (Closing, "\"") => Ok(CsvState(..state, field: push(state.field, c), mode: Quoted))
+        (_, ",") => Ok(end_field(state))
+        (_, "\n") => Ok(end_row(state))
+        (_, "\r") => Ok(state)
+        (Closing, _) => Err(CsvError(line: state.line, reason: "unexpected `{c}` after a closing quote"))
+        (Plain, "\"") => open_quote(state)
+        (Plain, _) => Ok(CsvState(..state, field: push(state.field, c)))
+    }
+}
+
+private fn open_quote(state: CsvState) -> Result[CsvState, CsvError] {
+    if len(state.field) > 0 {
+        return Err(CsvError(line: state.line, reason: "quote in the middle of an unquoted field"))
+    }
+    Ok(CsvState(..state, mode: Quoted, opened: state.line))
+}
+
+private fn end_field(state: CsvState) -> CsvState {
+    CsvState(..state, row: push(state.row, join(state.field, "")), field: [], mode: Plain)
+}
+
+private fn end_row(state: CsvState) -> CsvState {
+    let closed = end_field(state)
+    CsvState(..closed, rows: push(closed.rows, closed.row), row: [], line: closed.line + 1)
+}
+
+private fn put_row(sheet: Sheet, row: Int, fields: List[Str]) -> Sheet {
+    var s = sheet
+    for (col, text) in enumerate(fields) {
+        if text != "" { s = put_cell(s, cell_key(col, row), text) }
+    }
+    s
+}
+
+// ---- tests -----------------------------------------------------------
+
+private fn demo_sheet() -> Sheet {
+    build_sheet([("A1", "item"), ("B1", "price"), ("A2", "tea"), ("B2", "2.5"), ("A3", "cake"), ("B3", "12"), ("A4", "total"), ("B4", "=SUM(B2:B3)"), ("C4", "=B4/0")])
+}
+
+test "render: aligned table with letters and row numbers" {
+    let expected = [
+        "  | A     | B     | C       |",
+        "--+-------+-------+---------+",
+        "1 | item  | price |         |",
+        "2 | tea   |  2.50 |         |",
+        "3 | cake  | 12.00 |         |",
+        "4 | total | 14.50 | #DIV/0! |"
+    ]
+    assert render_table(demo_sheet(), whole_sheet(demo_sheet()), 2) == join(expected, "\n")
+}
+
+test "render: decimals are configurable and a sub-region can be shown" {
+    let expected = [
+        "  | B  |",
+        "--+----+",
+        "2 |  2 |",
+        "3 | 12 |",
+        "4 | 14 |"
+    ]
+    assert render_table(demo_sheet(), region("B2", "B4"), 0) == join(expected, "\n")
+    assert contains(render_table(demo_sheet(), region("B4", "B2"), 3), "| 14.500 |")
+}
+
+test "render: wide row numbers, booleans and an empty sheet" {
+    let s = build_sheet([("A9", "=1<2"), ("A10", "-3")])
+    let expected = [
+        "   | A    |",
+        "---+------+",
+        " 9 | TRUE |",
+        "10 | -3.0 |"
+    ]
+    assert render_table(s, region("A9", "A10"), 1) == join(expected, "\n")
+    assert render_table(new_sheet(), whole_sheet(new_sheet()), 2) == "  | A |\n--+---+\n1 |   |"
+}
+
+test "render_table rejects negative decimals" fails R0004 {
+    let _ = render_table(demo_sheet(), region("A1", "B2"), -1)
+}
+
+test "render_table rejects a region whose corners are swapped" fails R0004 {
+    let _ = render_table(demo_sheet(), Region(top_left: cell_key(1, 1), bottom_right: cell_key(0, 0)), 2)
+}
+
+test "region rejects a bad cell name" fails R0004 {
+    let _ = region("A1", "B0")
+}
+
+test "csv: fields are quoted only when needed" {
+    assert csv_field("plain") == "plain"
+    assert csv_field("a,b") == "\"a,b\""
+    assert csv_field("say \"hi\"") == "\"say \"\"hi\"\"\""
+    assert csv_field(" padded") == "\" padded\""
+    assert csv_line(["1", "", "x,y"]) == "1,,\"x,y\""
+}
+
+test "csv: parse plain rows, empty fields and blank lines" {
+    assert parse_csv("a,b\n1,2\n") == Ok([["a", "b"], ["1", "2"]])
+    assert parse_csv("a,,c\r\n,\r\n") == Ok([["a", "", "c"], ["", ""]])
+    assert parse_csv("a\n\nb") == Ok([["a"], [""], ["b"]])
+    assert parse_csv("") == Ok([])
+}
+
+test "csv: parse quotes, commas and escaped quotes inside fields" {
+    assert parse_csv("\"a,b\",c\n") == Ok([["a,b", "c"]])
+    assert parse_csv("\"say \"\"hi\"\"\",\"\"\n") == Ok([["say \"hi\"", ""]])
+    assert parse_csv("\"two\nlines\",x") == Ok([["two\nlines", "x"]])
+    assert parse_csv("x,\"=IF(A1>1,\"\"big\"\",\"\"small\"\")\"") == Ok([["x", "=IF(A1>1,\"big\",\"small\")"]])
+}
+
+test "csv: errors name the line" {
+    assert parse_csv("a,b\n\"open,c\nd") == Err(CsvError(line: 2, reason: "quoted field is never closed"))
+    assert parse_csv("a\nb,\"x\"y") == Err(CsvError(line: 2, reason: "unexpected `y` after a closing quote"))
+    assert parse_csv("ab\"c\"") == Err(CsvError(line: 1, reason: "quote in the middle of an unquoted field"))
+}
+
+test "csv: import evaluates formulas" {
+    let s = unwrap_or(ok(import_csv("1,2,=A1+B1\n\"x,y\",,\"=CONCAT(A2,\"\"!\"\")\"\n")), new_sheet())
+    assert shown_at(s, "C1") == "3"
+    assert shown_at(s, "A2") == "x,y"
+    assert shown_at(s, "C2") == "x,y!"
+    assert used_size(s) == (3, 2)
+}
+
+test "csv: export then import gives the same sheet" {
+    let s = build_sheet([("A1", "name, with comma"), ("B1", "say \"hi\""), ("A2", "=SUM(B2:C2)"), ("B2", "1.5"), ("C2", "=IF(B2>1, \"big\", \"small\")"), ("C3", " spaced ")])
+    let text = export_csv(s, whole_sheet(s))
+    let back = unwrap_or(ok(import_csv(text)), new_sheet())
+    assert back.raw == s.raw
+    assert back.values == s.values
+    assert export_csv(back, whole_sheet(back)) == text
+}
+
+test "csv: import then export gives the same text" {
+    let text = "item,qty,price\ntea,2,2.5\n\"cake, big\",1,12\ntotal,,\"=SUM(C2:C3)\"\n"
+    let s = unwrap_or(ok(import_csv(text)), new_sheet())
+    assert export_csv(s, whole_sheet(s)) == "item,qty,price\ntea,2,2.5\n\"cake, big\",1,12\ntotal,,=SUM(C2:C3)\n"
+    assert export_values_csv(s, region("A3", "C4"), 1) == "\"cake, big\",1.0,12.0\ntotal,,14.5\n"
+}

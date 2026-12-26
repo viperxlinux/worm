@@ -1,0 +1,102 @@
+// expect: E0304 E0304 E0101 E0207 E0207 E0104 E0206 E0206 E0101 E0104 E0304 E0508 E0002 E0101 E0301 E0502 E0301 E0401 E0202 E0101 E0101
+fn f(o: Option[Int]) -> Option[Int]
+    requires o? > 0
+{ Some(7) }
+
+fn g(x: Int) -> Int
+    ensures match x { 0 => return true, _ => true }
+{ x }
+
+fn say(s: Str) ! io { print(s) }
+fn h(cb: Fn(Str) -> Unit) { cb("via h") }
+fn app[T](f: Fn(T) -> Unit, x: T) { f(x) }
+fn escape() { app(h, say) }
+
+struct P { a: Int }
+fn mk() -> P { P(a: 1) }
+fn temp() { mk().a = 4 }
+fn one() -> Int { 1 }
+fn two() -> Int { 2 }
+fn rebind() { one = two }
+
+fn same(k: Fn(Int) -> Int) -> Bool { [k] == [k] }
+
+fn dup(t: (Int, Int)) -> Int {
+    let ff = fn(z: Int, z: Int) => z
+    match t { (a, a) => a }
+}
+
+// Round three.
+fn pr(s: Str) ! io { print(s) }
+fn callit(cb: Fn(Str) -> Unit) { cb("esc") }
+fn hi(g: Fn(Fn(Str) -> Unit ! io) -> Unit) { g(pr) }
+fn contra() { hi(callit) }
+
+struct HoldsFn { f: Fn(Int) -> Int }
+fn eq_struct(a: HoldsFn) -> Bool { a == a }
+
+fn noisy(x: Int) -> Bool ! io {
+    print(x)
+    true
+}
+fn contract_effect(x: Int) -> Int ! io
+    requires noisy(x)
+{ x }
+
+fn write_only() -> Int {
+    var x = 1
+    x = 2
+    x += 3
+    7
+}
+
+fn one_tuple() -> Int { (3,) }
+
+// Round four.
+fn ident[T](x: T) -> T { x }
+fn launder(f: Fn(Int) -> Unit ! e) -> Fn(Int) -> Unit { ident(f) }
+fn erased(f: Fn(Int) -> Unit ! e) { ident(f)(1) }
+fn show(x: Int) ! io { print(x) }
+fn mk_err() -> Result[Int, Fn(Int) -> Unit ! io] { Err(show) }
+fn question() -> Result[Int, Fn(Int) -> Unit] {
+    let v = mk_err()?
+    Ok(v)
+}
+fn each_int(xs: List[Int], f: Fn(Int) -> Unit ! e) ! e {
+    for x in xs { f(x) }
+}
+fn poly_value() {
+    let g = each_int
+    g([1], fn(x) => {})
+}
+fn big(t: (Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool, Bool)) -> Int {
+    match t {
+        (true, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 0
+        (_, true, _, _, _, _, _, _, _, _, _, _, _, _, _, _) => 1
+        (_, _, true, _, _, _, _, _, _, _, _, _, _, _, _, _) => 2
+        (_, _, _, true, _, _, _, _, _, _, _, _, _, _, _, _) => 3
+        (_, _, _, _, true, _, _, _, _, _, _, _, _, _, _, _) => 4
+        (_, _, _, _, _, true, _, _, _, _, _, _, _, _, _, _) => 5
+        (_, _, _, _, _, _, true, _, _, _, _, _, _, _, _, _) => 6
+        (_, _, _, _, _, _, _, true, _, _, _, _, _, _, _, _) => 7
+        (_, _, _, _, _, _, _, _, true, _, _, _, _, _, _, _) => 8
+        (_, _, _, _, _, _, _, _, _, true, _, _, _, _, _, _) => 9
+        (_, _, _, _, _, _, _, _, _, _, true, _, _, _, _, _) => 10
+        (_, _, _, _, _, _, _, _, _, _, _, true, _, _, _, _) => 11
+        (_, _, _, _, _, _, _, _, _, _, _, _, true, _, _, _) => 12
+        (_, _, _, _, _, _, _, _, _, _, _, _, _, true, _, _) => 13
+        (_, _, _, _, _, _, _, _, _, _, _, _, _, _, true, _) => 14
+        (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, true) => 15
+    }
+}
+
+// Round five.
+fn float_key() -> Int { len(insert(Map(), 1.5, 1)) }
+fn quiet(x: Int) -> Int { x }
+fn loud(x: Int) -> Int ! io {
+    print(x)
+    x
+}
+fn narrow() -> List[Fn(Int) -> Int] { push([quiet], loud) }
+fn use_cb[T](x: T, f: Fn(T) -> Int) -> Int { f(x) }
+fn contra_generic() -> Int { use_cb(loud, fn(g: Fn(Int) -> Int) => g(1)) }

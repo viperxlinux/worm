@@ -1,0 +1,135 @@
+// Generics, function values, higher-order built-ins and Map.
+struct Item { name: Str, qty: Int, price: Float }
+
+struct Pair[A, B] { first: A, second: B }
+
+enum Tree[T] {
+    Leaf
+    Node(Tree[T], T, Tree[T])
+}
+
+// A generic function: `T` can only be moved around and compared with `==`,
+// so the ordering comes in as a function.
+fn tree_insert[T](t: Tree[T], x: T, less: Fn(T, T) -> Bool) -> Tree[T] {
+    match t {
+        Leaf => Node(Leaf, x, Leaf)
+        Node(l, v, r) => if less(x, v) {
+            Node(tree_insert(l, x, less), v, r)
+        } else {
+            Node(l, v, tree_insert(r, x, less))
+        }
+    }
+}
+
+fn tree_to_list[T](t: Tree[T]) -> List[T] {
+    match t {
+        Leaf => []
+        Node(l, v, r) => concat(push(tree_to_list(l), v), tree_to_list(r))
+    }
+}
+
+fn tree_sort[T](xs: List[T], less: Fn(T, T) -> Bool) -> List[T] {
+    var t: Tree[T] = Leaf
+    for x in xs {
+        t = tree_insert(t, x, less)
+    }
+    tree_to_list(t)
+}
+
+fn total_value(items: List[Item]) -> Float {
+    items.fold(0.0, fn(acc, it) => acc + to_float(it.qty) * it.price)
+}
+
+// Count words; Map iterates in key order, so output is deterministic.
+fn word_counts(text: Str) -> Map[Str, Int] {
+    var counts: Map[Str, Int] = Map()
+    for w in split(lower(text), " ") {
+        if w != "" {
+            counts[w] = unwrap_or(get(counts, w), 0) + 1
+        }
+    }
+    counts
+}
+
+fn most_common(counts: Map[Str, Int]) -> Option[Pair[Str, Int]] {
+    var best: Option[Pair[Str, Int]] = None
+    for k in keys(counts) {
+        let n = counts[k]
+        let better = match best {
+            Some(p) => n > p.second
+            None => true
+        }
+        if better { best = Some(Pair(first: k, second: n)) }
+    }
+    best
+}
+
+// A function that returns a function; the closure captures `factor` by value.
+fn scaler(factor: Float) -> Fn(Float) -> Float {
+    fn(x) => x * factor
+}
+
+fn main() ! io {
+    let items = [
+        Item(name: "bolt", qty: 120, price: 0.25),
+        Item(name: "gear", qty: 8, price: 12.5),
+        Item(name: "motor", qty: 2, price: 99.0),
+    ]
+    let names = items.filter(fn(it) => it.qty < 100).map(fn(it) => upper(it.name))
+    print("low stock: {join(names, ", ")}")
+    print("total value: {total_value(items)}")
+
+    let by_price = sort_by(items, fn(a, b) => a.price > b.price)
+    print("most expensive: {by_price[0].name}")
+
+    print(tree_sort([5, 3, 9, 1, 4], fn(a, b) => a < b))
+    print(tree_sort(["pear", "apple", "fig"], fn(a, b) => len(a) < len(b)))
+
+    let counts = word_counts("the quick brown fox jumps over the lazy dog the end")
+    print(counts)
+    match most_common(counts) {
+        Some(p) => print("most common: {p.first} x{p.second}")
+        None => print("no words")
+    }
+
+    let with_tax = scaler(1.19)
+    print(map([100.0, 250.0], with_tax))
+}
+
+test "fold computes the stock value" {
+    assert total_value([Item(name: "a", qty: 2, price: 1.5)]) == 3.0
+}
+
+test "tree_sort sorts any type with a comparator" {
+    assert tree_sort([3, 1, 2], fn(a, b) => a < b) == [1, 2, 3]
+    assert tree_sort([3, 1, 2], fn(a, b) => a > b) == [3, 2, 1]
+    let empty: List[Str] = []
+    assert tree_sort(empty, fn(a, b) => a < b) == empty
+}
+
+test "maps have value semantics" {
+    let a = word_counts("x y x")
+    var b = a
+    b["z"] = 7
+    assert len(a) == 2
+    assert len(b) == 3
+    assert a["x"] == 2
+    assert get(a, "z") == None
+    assert keys(b) == ["x", "y", "z"]
+}
+
+test "closures capture by value" {
+    var k = 10
+    let add_k = fn(x: Int) => x + k
+    k = 99
+    assert add_k(1) == 11
+    assert map([1, 2], add_k) == [11, 12]
+}
+
+test "named functions are values" {
+    assert map(["  a ", "b  "], trim) == ["a", "b"]
+    assert sort([3, 1, 2]) == [1, 2, 3]
+    assert any([1, 2, 3], fn(x) => x > 2)
+    assert !all([1, 2, 3], fn(x) => x > 2)
+    assert find([1, 2, 3], fn(x) => x > 1) == Some(2)
+}

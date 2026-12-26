@@ -1,0 +1,795 @@
+// The sheet as a value: raw cell texts, their parsed contents, the memoised
+// values and the dependency graph in both directions.
+//
+// `put_cell` only records an edit; `recalc` then recomputes exactly the cells
+// that (transitively) read an edited cell, in dependency order. `set_cell`
+// does both. Cells on or behind a dependency cycle get `#CYCLE!`.
+
+import "cell.worm"
+import "lexer.worm"
+import "parser.worm"
+
+enum CellError {
+    DivZero
+    RefError
+    CycleError
+    NameError
+    ValueError
+    SyntaxError
+}
+
+enum Value {
+    NumV(Float)
+    TextV(Str)
+    BoolV(Bool)
+    EmptyV
+    ErrV(CellError)
+}
+
+enum Content {
+    NumberCell(Float)
+    TextCell(Str)
+    FormulaCell(Expr)
+    BrokenCell(ParseError)
+}
+
+struct Sheet {
+    // What was typed into each non-empty cell.
+    raw: Map[Int, Str],
+    content: Map[Int, Content],
+    // Memoised value of every non-empty cell.
+    values: Map[Int, Value],
+    // Formula cell -> the cells it reads (sorted, unique).
+    reads: Map[Int, List[Int]],
+    // Cell -> the formula cells that read it.
+    readers: Map[Int, List[Int]],
+    // Cells edited since the last `recalc`.
+    pending: List[Int],
+    // Cells recomputed by the last `recalc`, in evaluation order.
+    recalculated: List[Int]
+}
+
+fn new_sheet() -> Sheet {
+    Sheet(raw: Map(), content: Map(), values: Map(), reads: Map(), readers: Map(), pending: [], recalculated: [])
+}
+
+// Records new raw text for a cell ("" clears it) without recalculating.
+fn put_cell(sheet: Sheet, key: Int, raw: Str) -> Sheet
+    requires valid_key(key)
+    ensures has(result.raw, key) == (raw != "")
+    ensures len(result.pending) >= 1
+{
+    let unlinked = unlink(sheet, key)
+    let filled = if raw == "" { erase(unlinked, key) } else { fill(unlinked, key, raw) }
+    Sheet(..filled, pending: push(filled.pending, key))
+}
+
+// Recomputes the pending cells and everything that depends on them.
+fn recalc(sheet: Sheet) -> Sheet
+    ensures len(result.pending) == 0
+{
+    let cells = affected_cells(sheet)
+    let counts = blocked_counts(sheet, cells)
+    let ready = unblocked(cells, counts)
+    let done = run_wave(Wave(sheet: sheet, counts: counts, order: ready))
+    let stuck = still_blocked(cells, done.counts)
+    let order = concat(done.order, stuck)
+    // `done.sheet` is the last use of `done`, so the sheet moves out of it
+    // and marking the stuck cells does not copy its maps (see perf03.worm).
+    Sheet(..mark_cycles(done.sheet, stuck), pending: [], recalculated: order)
+}
+
+// One edit followed by the incremental recalculation it needs.
+fn set_cell(sheet: Sheet, key: Int, raw: Str) -> Sheet
+    requires valid_key(key)
+    ensures len(result.pending) == 0
+{
+    recalc(put_cell(sheet, key, raw))
+}
+
+// `set_cell` with the cell given by name, e.g. `set(s, "B2", "=A1*2")`.
+fn set(sheet: Sheet, name: Str, raw: Str) -> Sheet
+    requires is_some(cell_from_name(name))
+{
+    match cell_from_name(name) {
+        Some(key) => set_cell(sheet, key, raw)
+        None => sheet
+    }
+}
+
+// A sheet from (cell name, raw text) pairs, evaluated once at the end.
+fn build_sheet(cells: List[(Str, Str)]) -> Sheet
+    requires all(cells, fn((name, _)) => is_some(cell_from_name(name)))
+{
+    recalc(fold(cells, new_sheet(), fn(s, (name, raw)) => put_named(s, name, raw)))
+}
+
+fn value_at(sheet: Sheet, key: Int) -> Value { unwrap_or(get(sheet.values, key), EmptyV) }
+
+fn value_of(sheet: Sheet, name: Str) -> Value {
+    match cell_from_name(name) {
+        Some(key) => value_at(sheet, key)
+        None => ErrV(RefError)
+    }
+}
+
+// The value of a cell as plain text, e.g. "7", "2.5", "abc", "#DIV/0!".
+fn shown_at(sheet: Sheet, name: Str) -> Str { value_text(value_of(sheet, name)) }
+
+fn raw_at(sheet: Sheet, key: Int) -> Str { unwrap_or(get(sheet.raw, key), "") }
+
+fn error_text(e: CellError) -> Str {
+    match e {
+        DivZero => "#DIV/0!"
+        RefError => "#REF!"
+        CycleError => "#CYCLE!"
+        NameError => "#NAME?"
+        ValueError => "#VALUE!"
+        SyntaxError => "#ERROR!"
+    }
+}
+
+fn value_text(v: Value) -> Str {
+    match v {
+        NumV(n) => number_text(n)
+        TextV(t) => t
+        BoolV(b) => if b { "TRUE" } else { "FALSE" }
+        EmptyV => ""
+        ErrV(e) => error_text(e)
+    }
+}
+
+// Whole numbers without a fraction ("7"), everything else as a Float ("2.5").
+fn number_text(n: Float) -> Str {
+    if n == floor(n) && abs(n) < 1.0e15 { str(to_int(n)) } else { str(n) }
+}
+
+// Names of the cells the last recalculation recomputed, in evaluation order.
+fn recalculated_names(sheet: Sheet) -> List[Str] { map(sheet.recalculated, cell_name) }
+
+// Why a formula cell could not be parsed, if that is the case.
+fn syntax_error_at(sheet: Sheet, key: Int) -> Option[ParseError] {
+    match get(sheet.content, key) {
+        Some(BrokenCell(e)) => Some(e)
+        _ => None
+    }
+}
+
+// The dependency cycle that makes `key` a `#CYCLE!` cell, as a closed path
+// (first == last, each cell reads the next); [] when the cell is not one.
+// A cell that merely reads into a cycle reports the cycle it runs into.
+fn cycle_path(sheet: Sheet, key: Int) -> List[Int]
+    ensures len(result) == 0 || (len(result) >= 2 && first(result) == last(result))
+{
+    var path: List[Int] = []
+    var index: Map[Int, Int] = Map()
+    var current = key
+    while true {
+        match get(index, current) {
+            Some(at) => return push(slice(path, at, len(path)), current)
+            None => {
+                index = insert(index, current, len(path))
+                path = push(path, current)
+            }
+        }
+        match find(reads_of(sheet, current), fn(read) => in_cycle(sheet, read)) {
+            Some(next) => current = next
+            None => return []
+        }
+    }
+}
+
+// `cycle_path` as text: "A1 -> B1 -> A1".
+fn cycle_text(sheet: Sheet, key: Int) -> Str { join(map(cycle_path(sheet, key), cell_name), " -> ") }
+
+// Number of columns and rows needed to show every non-empty cell.
+fn used_size(sheet: Sheet) -> (Int, Int) {
+    fold(keys(sheet.raw), (0, 0), fn((cols, rows), key) => (max(cols, key_col(key) + 1), max(rows, key_row(key) + 1)))
+}
+
+fn parse_content(raw: Str) -> Content {
+    if starts_with(raw, "=") {
+        match parse_formula(raw) {
+            Ok(e) => FormulaCell(e)
+            Err(e) => BrokenCell(e)
+        }
+    } else {
+        match plain_number(raw) {
+            Some(n) => NumberCell(n)
+            None => TextCell(raw)
+        }
+    }
+}
+
+// ---- contents and the dependency graph -------------------------------
+
+private fn put_named(sheet: Sheet, name: Str, raw: Str) -> Sheet {
+    match cell_from_name(name) {
+        Some(key) => put_cell(sheet, key, raw)
+        None => sheet
+    }
+}
+
+// A decimal number such as "12", "-3.5" or "1e3"; not "inf", not "".
+private fn plain_number(raw: Str) -> Option[Float] {
+    let text = trim(raw)
+    if text == "" || !all(chars(text), fn(c) => contains("0123456789+-.eE", c)) { return None }
+    ok(parse_float(text))
+}
+
+private fn reads_of(sheet: Sheet, key: Int) -> List[Int] { unwrap_or(get(sheet.reads, key), []) }
+
+private fn readers_of(sheet: Sheet, key: Int) -> List[Int] { unwrap_or(get(sheet.readers, key), []) }
+
+private fn in_cycle(sheet: Sheet, key: Int) -> Bool { value_at(sheet, key) == ErrV(CycleError) }
+
+private fn content_reads(content: Content) -> List[Int] {
+    match content {
+        FormulaCell(e) => unique_sorted(sort(references(e)))
+        _ => []
+    }
+}
+
+private fn unique_sorted(xs: List[Int]) -> List[Int]
+    ensures len(result) <= len(xs)
+{
+    var out: List[Int] = []
+    for x in xs {
+        if last(out) != Some(x) { out = push(out, x) }
+    }
+    out
+}
+
+// Forgets what `key` used to read.
+private fn unlink(sheet: Sheet, key: Int) -> Sheet {
+    var s = sheet
+    for read in reads_of(s, key) {
+        s = drop_reader(s, read, key)
+    }
+    Sheet(..s, reads: remove(s.reads, key))
+}
+
+private fn drop_reader(sheet: Sheet, read: Int, reader: Int) -> Sheet {
+    let remaining = filter(readers_of(sheet, read), fn(k) => k != reader)
+    if len(remaining) == 0 {
+        Sheet(..sheet, readers: remove(sheet.readers, read))
+    } else {
+        Sheet(..sheet, readers: insert(sheet.readers, read, remaining))
+    }
+}
+
+// Appends in place: reading the list with `get`, pushing and inserting it
+// back would copy the whole list on every call (see perf02.worm).
+private fn add_reader(sheet: Sheet, read: Int, reader: Int) -> Sheet {
+    var s = sheet
+    if !has(s.readers, read) { s.readers[read] = [] }
+    s.readers[read] = push(s.readers[read], reader)
+    s
+}
+
+// Stores the content of a cell that reads nothing yet, and links what it reads.
+private fn fill(sheet: Sheet, key: Int, raw: Str) -> Sheet {
+    let content = parse_content(raw)
+    let reads = content_reads(content)
+    var s = sheet
+    for read in reads {
+        s = add_reader(s, read, key)
+    }
+    if len(reads) > 0 { s.reads = insert(s.reads, key, reads) }
+    Sheet(..s, raw: insert(s.raw, key, raw), content: insert(s.content, key, content))
+}
+
+private fn erase(sheet: Sheet, key: Int) -> Sheet {
+    Sheet(..sheet, raw: remove(sheet.raw, key), content: remove(sheet.content, key))
+}
+
+private fn store_value(sheet: Sheet, key: Int, value: Value) -> Sheet {
+    if value == EmptyV {
+        Sheet(..sheet, values: remove(sheet.values, key))
+    } else {
+        Sheet(..sheet, values: insert(sheet.values, key, value))
+    }
+}
+
+// ---- recalculation ---------------------------------------------------
+
+// The cells being recomputed, how many not yet computed cells each one still
+// waits for, and the order in which cells became computable.
+private struct Wave { sheet: Sheet, counts: Map[Int, Int], order: List[Int] }
+
+// The pending cells and all their direct and indirect readers, in key order.
+private fn affected_cells(sheet: Sheet) -> List[Int] {
+    var seen: Map[Int, Bool] = Map()
+    var work = sheet.pending
+    var i = 0
+    while i < len(work) {
+        let key = work[i]
+        i += 1
+        if has(seen, key) { continue }
+        seen = insert(seen, key, true)
+        work = concat(work, readers_of(sheet, key))
+    }
+    keys(seen)
+}
+
+// For each affected cell, how many affected cells it reads.
+private fn blocked_counts(sheet: Sheet, cells: List[Int]) -> Map[Int, Int] {
+    var counts: Map[Int, Int] = Map()
+    for key in cells {
+        counts = insert(counts, key, 0)
+    }
+    for key in cells {
+        for reader in readers_of(sheet, key) {
+            counts[reader] += 1
+        }
+    }
+    counts
+}
+
+private fn unblocked(cells: List[Int], counts: Map[Int, Int]) -> List[Int] {
+    var out: List[Int] = []
+    for key in cells {
+        if counts[key] == 0 { out = push(out, key) }
+    }
+    out
+}
+
+// The cells that never became computable: they are on or behind a cycle.
+private fn still_blocked(cells: List[Int], counts: Map[Int, Int]) -> List[Int] {
+    var out: List[Int] = []
+    for key in cells {
+        if counts[key] > 0 { out = push(out, key) }
+    }
+    out
+}
+
+private fn mark_cycles(sheet: Sheet, stuck: List[Int]) -> Sheet {
+    var s = sheet
+    for key in stuck {
+        s = store_value(s, key, ErrV(CycleError))
+    }
+    s
+}
+
+// Computes every cell of `order`, appending cells as they become computable.
+private fn run_wave(start: Wave) -> Wave {
+    var wave = start
+    var i = 0
+    while i < len(wave.order) {
+        let key = wave.order[i]
+        wave = compute(wave, key)
+        i += 1
+    }
+    wave
+}
+
+private fn compute(wave: Wave, key: Int) -> Wave {
+    let value = evaluate(wave.sheet, key)
+    var next = Wave(..wave, sheet: store_value(wave.sheet, key, value))
+    for reader in readers_of(next.sheet, key) {
+        next = release(next, reader)
+    }
+    next
+}
+
+// One of the cells `reader` waits for is computed now.
+private fn release(wave: Wave, reader: Int) -> Wave {
+    var next = wave
+    next.counts[reader] -= 1
+    if next.counts[reader] == 0 { next.order = push(next.order, reader) }
+    next
+}
+
+// ---- evaluation ------------------------------------------------------
+
+private fn evaluate(sheet: Sheet, key: Int) -> Value {
+    match get(sheet.content, key) {
+        None => EmptyV
+        Some(NumberCell(n)) => NumV(n)
+        Some(TextCell(t)) => TextV(t)
+        Some(FormulaCell(e)) => eval(sheet, e)
+        Some(BrokenCell(_)) => ErrV(SyntaxError)
+    }
+}
+
+private fn eval(sheet: Sheet, e: Expr) -> Value {
+    match e {
+        Number(n) => NumV(n)
+        Text(t) => TextV(t)
+        Truth(b) => BoolV(b)
+        Ref(key) => value_at(sheet, key)
+        RangeRef(_, _) => ErrV(ValueError)
+        BadRef => ErrV(RefError)
+        Name(_) => ErrV(NameError)
+        Neg(inner) => settle(negate(eval(sheet, inner)))
+        Binary(op, l, r) => settle(binary(op, eval(sheet, l), eval(sheet, r)))
+        Call(name, call_args) => settle(call(sheet, name, call_args))
+    }
+}
+
+private fn settle(r: Result[Value, CellError]) -> Value {
+    match r {
+        Ok(v) => v
+        Err(e) => ErrV(e)
+    }
+}
+
+private fn as_number(v: Value) -> Result[Float, CellError] {
+    match v {
+        NumV(n) => Ok(n)
+        BoolV(b) => Ok(if b { 1.0 } else { 0.0 })
+        EmptyV => Ok(0.0)
+        TextV(_) => Err(ValueError)
+        ErrV(e) => Err(e)
+    }
+}
+
+private fn as_text(v: Value) -> Result[Str, CellError] {
+    match v {
+        ErrV(e) => Err(e)
+        other => Ok(value_text(other))
+    }
+}
+
+private fn as_truth(v: Value) -> Result[Bool, CellError] {
+    match v {
+        BoolV(b) => Ok(b)
+        NumV(n) => Ok(n != 0.0)
+        EmptyV => Ok(false)
+        TextV(_) => Err(ValueError)
+        ErrV(e) => Err(e)
+    }
+}
+
+private fn negate(v: Value) -> Result[Value, CellError] {
+    Ok(NumV(0.0 - as_number(v)?))
+}
+
+private fn binary(op: BinOp, a: Value, b: Value) -> Result[Value, CellError] {
+    match op {
+        Add => Ok(NumV(as_number(a)? + as_number(b)?))
+        Sub => Ok(NumV(as_number(a)? - as_number(b)?))
+        Mul => Ok(NumV(as_number(a)? * as_number(b)?))
+        Div => divide(as_number(a)?, as_number(b)?)
+        CmpEq => Ok(BoolV(compare(a, b)? == 0))
+        CmpNe => Ok(BoolV(compare(a, b)? != 0))
+        CmpLt => Ok(BoolV(compare(a, b)? < 0))
+        CmpLe => Ok(BoolV(compare(a, b)? <= 0))
+        CmpGt => Ok(BoolV(compare(a, b)? > 0))
+        CmpGe => Ok(BoolV(compare(a, b)? >= 0))
+    }
+}
+
+private fn divide(x: Float, y: Float) -> Result[Value, CellError] {
+    if y == 0.0 { Err(DivZero) } else { Ok(NumV(x / y)) }
+}
+
+// -1, 0 or 1. Texts compare with texts, everything else as numbers.
+private fn compare(a: Value, b: Value) -> Result[Int, CellError] {
+    match (a, b) {
+        (ErrV(e), _) => Err(e)
+        (_, ErrV(e)) => Err(e)
+        (TextV(x), TextV(y)) => Ok(if x < y { -1 } else if x > y { 1 } else { 0 })
+        (TextV(x), EmptyV) => Ok(if x == "" { 0 } else { 1 })
+        (EmptyV, TextV(y)) => Ok(if y == "" { 0 } else { -1 })
+        (x, y) => {
+            let (m, n) = (as_number(x)?, as_number(y)?)
+            Ok(if m < n { -1 } else if m > n { 1 } else { 0 })
+        }
+    }
+}
+
+private fn call(sheet: Sheet, name: Str, call_args: List[Expr]) -> Result[Value, CellError] {
+    match name {
+        "SUM" => Ok(NumV(total(numbers(sheet, call_args)?)))
+        "AVG" => average(numbers(sheet, call_args)?)
+        "MIN" => Ok(NumV(extreme(numbers(sheet, call_args)?, fn(x, y) => x < y)))
+        "MAX" => Ok(NumV(extreme(numbers(sheet, call_args)?, fn(x, y) => x > y)))
+        "COUNT" => Ok(NumV(to_float(len(numbers(sheet, call_args)?))))
+        "IF" => choose(sheet, call_args)
+        "ABS" => Ok(NumV(abs(as_number(only(scalars(sheet, call_args))?)?)))
+        "ROUND" => round_call(scalars(sheet, call_args))
+        "LEN" => Ok(NumV(to_float(len(as_text(only(scalars(sheet, call_args))?)?))))
+        "UPPER" => Ok(TextV(upper(as_text(only(scalars(sheet, call_args))?)?)))
+        "CONCAT" => concat_call(scalars(sheet, call_args))
+        _ => Err(NameError)
+    }
+}
+
+private fn scalars(sheet: Sheet, call_args: List[Expr]) -> List[Value] {
+    map(call_args, fn(arg) => eval(sheet, arg))
+}
+
+// The single argument of a one-argument function.
+private fn only(values: List[Value]) -> Result[Value, CellError] {
+    if len(values) == 1 { Ok(values[0]) } else { Err(ValueError) }
+}
+
+// The numbers an aggregate function sees: cells and ranges contribute their
+// numeric cells only (texts and empty cells are skipped), other arguments
+// must be numbers. Any error among them wins.
+private fn numbers(sheet: Sheet, call_args: List[Expr]) -> Result[List[Float], CellError] {
+    var out: List[Float] = []
+    for arg in call_args {
+        match arg {
+            Ref(key) => out = concat(out, cell_numbers(sheet, [key])?)
+            RangeRef(a, b) => out = concat(out, cell_numbers(sheet, range_keys(a, b))?)
+            other => out = push(out, as_number(eval(sheet, other))?)
+        }
+    }
+    Ok(out)
+}
+
+private fn cell_numbers(sheet: Sheet, cells: List[Int]) -> Result[List[Float], CellError] {
+    var out: List[Float] = []
+    for key in cells {
+        match value_at(sheet, key) {
+            NumV(n) => out = push(out, n)
+            ErrV(e) => return Err(e)
+            _ => continue
+        }
+    }
+    Ok(out)
+}
+
+private fn total(xs: List[Float]) -> Float { fold(xs, 0.0, fn(acc, x) => acc + x) }
+
+private fn average(xs: List[Float]) -> Result[Value, CellError] {
+    if len(xs) == 0 { Err(DivZero) } else { Ok(NumV(total(xs) / to_float(len(xs)))) }
+}
+
+// The element that beats all others, 0 for no elements.
+private fn extreme(xs: List[Float], beats: Fn(Float, Float) -> Bool) -> Float {
+    match first(xs) {
+        Some(x) => fold(xs, x, fn(best, y) => if beats(y, best) { y } else { best })
+        None => 0.0
+    }
+}
+
+// IF(condition, then [, else]); only the chosen branch is evaluated.
+private fn choose(sheet: Sheet, call_args: List[Expr]) -> Result[Value, CellError] {
+    if len(call_args) < 2 || len(call_args) > 3 { return Err(ValueError) }
+    if as_truth(eval(sheet, call_args[0]))? {
+        Ok(eval(sheet, call_args[1]))
+    } else if len(call_args) == 3 {
+        Ok(eval(sheet, call_args[2]))
+    } else {
+        Ok(BoolV(false))
+    }
+}
+
+// ROUND(x [, digits])
+private fn round_call(values: List[Value]) -> Result[Value, CellError] {
+    if len(values) < 1 || len(values) > 2 { return Err(ValueError) }
+    let x = as_number(values[0])?
+    let digits = if len(values) == 2 { as_number(values[1])? } else { 0.0 }
+    let scale = pow(10.0, floor(digits))
+    Ok(NumV(round(x * scale) / scale))
+}
+
+private fn concat_call(values: List[Value]) -> Result[Value, CellError] {
+    var parts: List[Str] = []
+    for v in values {
+        parts = push(parts, as_text(v)?)
+    }
+    Ok(TextV(join(parts, "")))
+}
+
+// ---- tests -----------------------------------------------------------
+
+private fn calc(formula: Str) -> Str { shown_at(build_sheet([("A1", formula)]), "A1") }
+
+test "sheet: numbers, texts and formulas" {
+    let s = build_sheet([("A1", "2"), ("B1", "hello"), ("C1", "=A1*3"), ("D1", " 4.5 ")])
+    assert value_of(s, "A1") == NumV(2.0)
+    assert value_of(s, "B1") == TextV("hello")
+    assert value_of(s, "C1") == NumV(6.0)
+    assert value_of(s, "D1") == NumV(4.5)
+    assert value_of(s, "E1") == EmptyV
+    assert parse_content("inf") == TextCell("inf")
+    assert parse_content("-1e3") == NumberCell(-1000.0)
+}
+
+test "sheet: arithmetic precedence when evaluating" {
+    assert calc("=1+2*3") == "7"
+    assert calc("=(1+2)*3") == "9"
+    assert calc("=10-4-3") == "3"
+    assert calc("=2*3+4*5") == "26"
+    assert calc("=-2*-3") == "6"
+    assert calc("=7/2") == "3.5"
+    assert calc("=1+2<2*2") == "TRUE"
+}
+
+test "sheet: comparisons" {
+    assert calc("=1<2") == "TRUE"
+    assert calc("=2<=1") == "FALSE"
+    assert calc("=3=3") == "TRUE"
+    assert calc("=3<>3") == "FALSE"
+    assert calc("=\"a\"<\"b\"") == "TRUE"
+    assert calc("=\"a\">=\"b\"") == "FALSE"
+    assert calc("=\"a\"<1") == "#VALUE!"
+}
+
+test "sheet: aggregate functions over ranges" {
+    let s = build_sheet([("A1", "1"), ("A2", "2"), ("A3", "x"), ("B1", "10"), ("B2", "20"), ("C1", "=SUM(A1:B3)"), ("C2", "=AVG(A1:B2)"), ("C3", "=MIN(A1:B2)"), ("C4", "=MAX(A1:B2, 99)"), ("C5", "=COUNT(A1:B3)"), ("C6", "=SUM(B2:A1, A1, 0.5)")])
+    assert shown_at(s, "C1") == "33"
+    assert shown_at(s, "C2") == "8.25"
+    assert shown_at(s, "C3") == "1"
+    assert shown_at(s, "C4") == "99"
+    assert shown_at(s, "C5") == "4"
+    assert shown_at(s, "C6") == "34.5"
+}
+
+test "sheet: scalar functions" {
+    assert calc("=ABS(-3.5)") == "3.5"
+    assert calc("=ROUND(2.567, 2)") == "2.57"
+    assert calc("=ROUND(2.5)") == "3"
+    assert calc("=ROUND(1234, -2)") == "1200"
+    assert calc("=LEN(\"hello\")") == "5"
+    assert calc("=UPPER(\"abc\")") == "ABC"
+    assert calc("=CONCAT(\"a\", 1, \"-\", 2.5, TRUE)") == "a1-2.5TRUE"
+    assert calc("=IF(1<2, \"yes\", \"no\")") == "yes"
+    assert calc("=IF(0, 1)") == "FALSE"
+    assert calc("=if(2>1, sum(1, 2), 0)") == "3"
+}
+
+test "sheet: IF evaluates only the chosen branch" {
+    assert calc("=IF(TRUE, 1, 1/0)") == "1"
+    assert calc("=IF(FALSE, 1, 1/0)") == "#DIV/0!"
+}
+
+test "sheet: #DIV/0!" {
+    assert calc("=1/0") == "#DIV/0!"
+    assert calc("=AVG(B1:B5)") == "#DIV/0!"
+    assert value_of(build_sheet([("A1", "=5/B1")]), "A1") == ErrV(DivZero)
+}
+
+test "sheet: #REF!" {
+    assert calc("=A0") == "#REF!"
+    assert calc("=ZZZ1+1") == "#REF!"
+    assert calc("=SUM(A1:A0)") == "#REF!"
+}
+
+test "sheet: #NAME?" {
+    assert calc("=NOPE(1)") == "#NAME?"
+    assert calc("=total*2") == "#NAME?"
+}
+
+test "sheet: #VALUE!" {
+    assert calc("=\"a\"+1") == "#VALUE!"
+    assert calc("=B1:B3") == "#VALUE!"
+    assert calc("=ABS(1, 2)") == "#VALUE!"
+    assert calc("=IF(\"x\", 1, 2)") == "#VALUE!"
+    assert calc("=-\"x\"") == "#VALUE!"
+}
+
+test "sheet: #ERROR! for a formula that does not parse, with position" {
+    let s = build_sheet([("A1", "=1+*2"), ("B1", "=A1+1")])
+    assert shown_at(s, "A1") == "#ERROR!"
+    assert shown_at(s, "B1") == "#ERROR!"
+    assert syntax_error_at(s, cell_key(0, 0)) == Some(ParseError(pos: 3, reason: "expected a value, found `*`"))
+    assert syntax_error_at(s, cell_key(1, 0)) == None
+}
+
+test "sheet: error values propagate through formulas and functions" {
+    let s = build_sheet([("A1", "=1/0"), ("A2", "=A1+1"), ("A3", "=SUM(A1:A2)"), ("A4", "=IF(A3, 1, 2)"), ("A5", "=CONCAT(\"x\", A4)"), ("A6", "=A2<3"), ("B1", "=NOPE()"), ("B2", "=A1+B1"), ("B3", "=B1+A1")])
+    assert map(["A2", "A3", "A4", "A5", "A6"], fn(n) => shown_at(s, n)) == ["#DIV/0!", "#DIV/0!", "#DIV/0!", "#DIV/0!", "#DIV/0!"]
+    assert shown_at(s, "B2") == "#DIV/0!"
+    assert shown_at(s, "B3") == "#NAME?"
+}
+
+test "sheet: an error disappears when its cause is repaired" {
+    let broken = build_sheet([("A1", "0"), ("A2", "=10/A1"), ("A3", "=A2+1")])
+    assert shown_at(broken, "A3") == "#DIV/0!"
+    let repaired = set(broken, "A1", "4")
+    assert shown_at(repaired, "A3") == "3.5"
+    assert shown_at(broken, "A3") == "#DIV/0!"
+}
+
+test "sheet: self cycle" {
+    let s = build_sheet([("A1", "=A1+1"), ("B1", "5")])
+    assert value_of(s, "A1") == ErrV(CycleError)
+    assert cycle_text(s, cell_key(0, 0)) == "A1 -> A1"
+    assert cycle_path(s, cell_key(1, 0)) == []
+}
+
+test "sheet: two-cell cycle and a cell that reads into it" {
+    let s = build_sheet([("A1", "=B1+1"), ("B1", "=A1*2"), ("C1", "=A1+1"), ("D1", "7")])
+    assert shown_at(s, "A1") == "#CYCLE!"
+    assert shown_at(s, "B1") == "#CYCLE!"
+    assert shown_at(s, "C1") == "#CYCLE!"
+    assert shown_at(s, "D1") == "7"
+    assert cycle_text(s, cell_key(0, 0)) == "A1 -> B1 -> A1"
+    assert cycle_text(s, cell_key(1, 0)) == "B1 -> A1 -> B1"
+    assert cycle_text(s, cell_key(2, 0)) == "A1 -> B1 -> A1"
+}
+
+test "sheet: long cycle reports the whole path" {
+    var s = new_sheet()
+    for row in range(0, 300) {
+        s = put_cell(s, cell_key(0, row), "=A{(row + 1) % 300 + 1}")
+    }
+    s = recalc(s)
+    let path = cycle_path(s, cell_key(0, 0))
+    assert len(path) == 301
+    assert slice(map(path, cell_name), 0, 3) == ["A1", "A2", "A3"]
+    assert last(path) == Some(cell_key(0, 0))
+    assert all(range(0, 300), fn(row) => value_at(s, cell_key(0, row)) == ErrV(CycleError))
+}
+
+test "sheet: breaking a cycle heals every cell on it" {
+    let s = build_sheet([("A1", "=C1+1"), ("B1", "=A1+1"), ("C1", "=B1+1")])
+    assert cycle_text(s, cell_key(0, 0)) == "A1 -> C1 -> B1 -> A1"
+    let healed = set(s, "C1", "10")
+    assert map(["A1", "B1", "C1"], fn(n) => shown_at(healed, n)) == ["11", "12", "10"]
+    assert sort(recalculated_names(healed)) == ["A1", "B1", "C1"]
+    assert cycle_path(healed, cell_key(0, 0)) == []
+}
+
+test "sheet: an edit can create a cycle" {
+    let s = build_sheet([("A1", "1"), ("B1", "=A1+1"), ("C1", "=B1+1")])
+    let looped = set(s, "A1", "=C1")
+    assert map(["A1", "B1", "C1"], fn(n) => shown_at(looped, n)) == ["#CYCLE!", "#CYCLE!", "#CYCLE!"]
+}
+
+test "sheet: incremental recalculation touches only dependents" {
+    let s = build_sheet([("A1", "1"), ("A2", "2"), ("B1", "=A1*10"), ("B2", "=A2*10"), ("C1", "=B1+B2"), ("D1", "=A2"), ("E1", "99")])
+    assert len(s.recalculated) == 7
+    let edited = set(s, "A1", "5")
+    assert recalculated_names(edited) == ["A1", "B1", "C1"]
+    assert shown_at(edited, "C1") == "70"
+    let other = set(edited, "A2", "3")
+    assert recalculated_names(other) == ["A2", "B2", "D1", "C1"]
+    assert shown_at(other, "C1") == "80"
+    assert recalculated_names(set(other, "E1", "100")) == ["E1"]
+}
+
+test "sheet: a cell is recomputed once, after everything it reads" {
+    let s = build_sheet([("A1", "1"), ("B1", "=A1+1"), ("B2", "=A1+2"), ("C1", "=B1+B2+A1"), ("D1", "=C1*C1")])
+    let edited = set(s, "A1", "2")
+    assert recalculated_names(edited) == ["A1", "B1", "B2", "C1", "D1"]
+    assert shown_at(edited, "D1") == "81"
+}
+
+test "sheet: changing a formula rewires its dependencies" {
+    let s = build_sheet([("A1", "1"), ("A2", "2"), ("B1", "=A1")])
+    let rewired = set(s, "B1", "=A2")
+    assert recalculated_names(set(rewired, "A1", "7")) == ["A1"]
+    assert recalculated_names(set(rewired, "A2", "7")) == ["A2", "B1"]
+    assert entries(rewired.readers) == [(cell_key(0, 1), [cell_key(1, 0)])]
+}
+
+test "sheet: range dependencies and clearing a cell" {
+    let s = build_sheet([("A1", "1"), ("A2", "2"), ("A3", "3"), ("B1", "=SUM(A1:A3)")])
+    let cleared = set(s, "A2", "")
+    assert recalculated_names(cleared) == ["A2", "B1"]
+    assert shown_at(cleared, "B1") == "4"
+    assert !has(cleared.raw, cell_key(0, 1))
+    assert !has(cleared.values, cell_key(0, 1))
+    let filled = set(cleared, "A3", "30")
+    assert shown_at(filled, "B1") == "31"
+}
+
+test "sheet: several pending edits are recalculated together" {
+    let s = build_sheet([("A1", "1"), ("A2", "2"), ("B1", "=A1+A2"), ("C9", "0")])
+    let edited = recalc(put_cell(put_cell(s, cell_key(0, 0), "10"), cell_key(0, 1), "20"))
+    assert recalculated_names(edited) == ["A1", "A2", "B1"]
+    assert shown_at(edited, "B1") == "30"
+}
+
+test "sheet: used size" {
+    assert used_size(new_sheet()) == (0, 0)
+    assert used_size(build_sheet([("C2", "1"), ("A5", "x")])) == (3, 5)
+}
+
+test "put_cell rejects a key outside the sheet" fails R0004 {
+    let _ = put_cell(new_sheet(), -1, "1")
+}
+
+test "set rejects a name that is not a cell" fails R0004 {
+    let _ = set(new_sheet(), "A0", "1")
+}
+
+test "build_sheet rejects bad cell names" fails R0004 {
+    let _ = build_sheet([("A1", "1"), ("nope", "2")])
+}

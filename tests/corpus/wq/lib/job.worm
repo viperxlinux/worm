@@ -1,0 +1,68 @@
+// The job record shared by the parser, the scheduler and the report.
+
+struct Job { name: Str, priority: Int, duration: Int, deps: List[Str], line: Int }
+
+// A job that does not come from a file (line 0).
+fn job(name: Str, priority: Int, duration: Int, deps: List[Str]) -> Job {
+    Job(name: name, priority: priority, duration: duration, deps: deps, line: 0)
+}
+
+// Calls `f` for every job in order; has exactly the effects of `f`.
+fn for_each_job(jobs: List[Job], f: Fn(Job) -> Unit ! e) ! e {
+    for j in jobs {
+        f(j)
+    }
+}
+
+fn job_names(jobs: List[Job]) -> List[Str] {
+    map(jobs, fn(j) => j.name)
+}
+
+fn total_work(jobs: List[Job]) -> Int {
+    fold(jobs, 0, fn(sum, j) => sum + j.duration)
+}
+
+fn find_job(jobs: List[Job], name: Str) -> Option[Job] {
+    find(jobs, fn(j) => j.name == name)
+}
+
+// The canonical one-line form of a job, as the parser reads it.
+fn format_job(j: Job) -> Str {
+    let head = "{j.name} {j.priority} {j.duration}"
+    if len(j.deps) == 0 {
+        head
+    } else {
+        head + " " + join(j.deps, ",")
+    }
+}
+
+private fn must_be_runnable(j: Job)
+    requires j.duration >= 1
+{
+}
+
+test "job() fills the fields and line 0" {
+    let j = job("a", 3, 4, ["x", "y"])
+    assert j == Job(name: "a", priority: 3, duration: 4, deps: ["x", "y"], line: 0)
+}
+
+test "format_job with and without dependencies" {
+    assert format_job(job("a", 3, 4, [])) == "a 3 4"
+    assert format_job(job("b", -1, 2, ["a", "c"])) == "b -1 2 a,c"
+}
+
+test "names, total work and lookup" {
+    let jobs = [job("a", 1, 2, []), job("b", 1, 5, ["a"])]
+    assert job_names(jobs) == ["a", "b"]
+    assert total_work(jobs) == 7
+    assert find_job(jobs, "b") == Some(jobs[1])
+    assert find_job(jobs, "zz") == None
+}
+
+test "for_each_job is pure with a pure callback" {
+    for_each_job([job("a", 1, 2, []), job("b", 1, 5, [])], must_be_runnable)
+}
+
+test "for_each_job runs the callback on every job" fails R0004 {
+    for_each_job([job("a", 1, 2, []), job("b", 1, 0, [])], must_be_runnable)
+}

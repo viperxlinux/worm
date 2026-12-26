@@ -1,0 +1,478 @@
+// The scheduler: jobs with dependencies and priorities on N simulated
+// workers. Policy: whenever a worker is idle, the ready job with the highest
+// priority starts on the idle worker with the lowest number; equal
+// priorities run in input order. Time is an integer and starts at 0.
+
+import "job.worm"
+import "pq.worm"
+
+enum SchedError {
+    DuplicateJob(Str)
+    BadDuration(Str, Int)
+    UnknownDep(Str, Str)
+    Cycle(List[Str])
+}
+
+// Worker `worker` runs `job` from `t0` (included) to `t1` (excluded).
+struct Slot { worker: Int, job: Str, t0: Int, t1: Int }
+
+struct Schedule { workers: Int, slots: List[Slot], makespan: Int, busy: List[Int] }
+
+struct ReadyJob { priority: Int, seq: Int }
+
+struct RunningJob { t1: Int, worker: Int, seq: Int }
+
+struct DepGraph { waiting: List[Int], dependents: List[List[Int]] }
+
+fn describe_sched_error(e: SchedError) -> Str {
+    match e {
+        DuplicateJob(name) => "job '{name}' is defined more than once"
+        BadDuration(name, d) => "job '{name}' has duration {d}, it must be at least 1"
+        UnknownDep(name, dep) => "job '{name}' depends on unknown job '{dep}'"
+        Cycle(path) => "dependency cycle: " + join(path, " -> ")
+    }
+}
+
+// A dependency cycle as `[a, b, ..., a]`, where each job depends on the next
+// one. Dependencies on unknown jobs are ignored here.
+fn find_cycle(jobs: List[Job]) -> Option[List[Str]]
+    ensures cycle_is_closed(result)
+{
+    var graph: Map[Str, List[Str]] = Map()
+    for j in jobs {
+        graph[j.name] = j.deps
+    }
+    var state: Map[Str, Int] = Map()
+    for root in jobs {
+        if has(state, root.name) {
+            continue
+        }
+        // depth-first search with an explicit stack: `path` is the chain of
+        // jobs being explored, `next[i]` the dependency of `path[i]` to try
+        var path = [root.name]
+        var next = [0]
+        state[root.name] = on_path()
+        while len(path) > 0 {
+            let top = len(path) - 1
+            let deps = graph[path[top]]
+            let k = next[top]
+            if k == len(deps) {
+                state[path[top]] = finished()
+                path = pop(path)
+                next = pop(next)
+                continue
+            }
+            next[top] = k + 1
+            let seen = unwrap_or(get(state, deps[k]), 0)
+            if seen == on_path() {
+                return Some(cycle_from(path, deps[k]))
+            }
+            if seen == 0 && has(graph, deps[k]) {
+                state[deps[k]] = on_path()
+                path = push(path, deps[k])
+                next = push(next, 0)
+            }
+        }
+    }
+    None
+}
+
+// Checks, in this order: duplicate names, durations, unknown dependencies
+// (in input order), cycles.
+fn validate_jobs(jobs: List[Job]) -> Result[Unit, SchedError] {
+    var known: Map[Str, Bool] = Map()
+    for j in jobs {
+        if has(known, j.name) {
+            return Err(DuplicateJob(j.name))
+        }
+        if j.duration < 1 {
+            return Err(BadDuration(j.name, j.duration))
+        }
+        known[j.name] = true
+    }
+    for j in jobs {
+        for d in j.deps {
+            if !has(known, d) {
+                return Err(UnknownDep(j.name, d))
+            }
+        }
+    }
+    match find_cycle(jobs) {
+        Some(path) => Err(Cycle(path))
+        None => Ok(())
+    }
+}
+
+// Length of the longest dependency chain: no number of workers can finish
+// earlier than this.
+fn critical_path(jobs: List[Job]) -> Int
+    requires is_ok(validate_jobs(jobs))
+    ensures result >= 0
+    ensures result <= total_work(jobs)
+{
+    let graph = dep_graph(jobs)
+    var waiting = graph.waiting
+    var start = map(jobs, fn(j) => 0 * j.duration)
+    var queue = filter(range(0, len(jobs)), fn(i) => waiting[i] == 0)
+    var head = 0
+    var longest = 0
+    while head < len(queue) {
+        let i = queue[head]
+        head += 1
+        let end = start[i] + jobs[i].duration
+        longest = max(longest, end)
+        for k in graph.dependents[i] {
+            start[k] = max(start[k], end)
+            waiting[k] -= 1
+            if waiting[k] == 0 {
+                queue = push(queue, k)
+            }
+        }
+    }
+    longest
+}
+
+// Runs the simulation. `Err` when the jobs cannot be scheduled at all.
+fn schedule(jobs: List[Job], workers: Int) -> Result[Schedule, SchedError]
+    requires workers >= 1
+    ensures schedule_holds(jobs, workers, result)
+{
+    validate_jobs(jobs)?
+    Ok(simulate(jobs, workers))
+}
+
+// True when `s` runs every job exactly once for its full duration, never two
+// jobs at once on a worker, never a job before its dependencies are done,
+// and its totals agree with its slots.
+fn is_valid_schedule(jobs: List[Job], s: Schedule) -> Bool {
+    if len(s.slots) != len(jobs) || len(s.busy) != s.workers {
+        return false
+    }
+    var start: Map[Str, Int] = Map()
+    var finish: Map[Str, Int] = Map()
+    var busy = map(s.busy, fn(b) => 0 * b)
+    var latest = 0
+    for slot in s.slots {
+        if has(start, slot.job) || slot.t0 < 0 || slot.worker < 0 || slot.worker >= s.workers {
+            return false
+        }
+        start[slot.job] = slot.t0
+        finish[slot.job] = slot.t1
+        busy[slot.worker] += slot.t1 - slot.t0
+        latest = max(latest, slot.t1)
+    }
+    for j in jobs {
+        if !has(start, j.name) || finish[j.name] - start[j.name] != j.duration {
+            return false
+        }
+        for d in j.deps {
+            if !has(finish, d) || finish[d] > start[j.name] {
+                return false
+            }
+        }
+    }
+    let by_worker = sort_by(s.slots, fn(a, b) => a.worker < b.worker || (a.worker == b.worker && a.t0 < b.t0))
+    for (i, b) in enumerate(by_worker) {
+        if i > 0 && by_worker[i - 1].worker == b.worker && by_worker[i - 1].t1 > b.t0 {
+            return false
+        }
+    }
+    busy == s.busy && latest == s.makespan
+}
+
+// The share of the makespan each worker spends working, 0.0 to 1.0.
+fn utilisation(s: Schedule) -> List[Float]
+    requires len(s.busy) == s.workers
+    requires s.makespan >= 0
+    requires all(s.busy, fn(b) => b >= 0 && b <= s.makespan)
+    ensures len(result) == s.workers
+    ensures all(result, fn(u) => u >= 0.0 && u <= 1.0)
+{
+    map(s.busy, fn(b) => if s.makespan == 0 { 0.0 } else { to_float(b) / to_float(s.makespan) })
+}
+
+// The slots of one worker in time order.
+fn slots_of(s: Schedule, worker: Int) -> List[Slot]
+    requires worker >= 0 && worker < s.workers
+{
+    sort_by(filter(s.slots, fn(slot) => slot.worker == worker), fn(a, b) => a.t0 < b.t0)
+}
+
+private fn cycle_is_closed(found: Option[List[Str]]) -> Bool {
+    match found {
+        None => true
+        Some(path) => len(path) >= 2 && first(path) == last(path)
+    }
+}
+
+private fn on_path() -> Int {
+    1
+}
+
+private fn finished() -> Int {
+    2
+}
+
+// For every job (by position): how many dependencies it waits for, and
+// which jobs wait for it. `jobs` must have passed `validate_jobs`.
+private fn dep_graph(jobs: List[Job]) -> DepGraph {
+    var index: Map[Str, Int] = Map()
+    var waiting: List[Int] = []
+    var dependents: List[List[Int]] = []
+    for (i, j) in enumerate(jobs) {
+        index[j.name] = i
+        waiting = push(waiting, len(j.deps))
+        dependents = push(dependents, [])
+    }
+    for (i, j) in enumerate(jobs) {
+        for d in j.deps {
+            let k = index[d]
+            dependents[k] = push(dependents[k], i)
+        }
+    }
+    DepGraph(waiting: waiting, dependents: dependents)
+}
+
+// The part of `path` from `name` on, closed with `name` again.
+private fn cycle_from(path: List[Str], name: Str) -> List[Str] {
+    var from = 0
+    for (i, p) in enumerate(path) {
+        if p == name {
+            from = i
+        }
+    }
+    push(slice(path, from, len(path)), name)
+}
+
+private fn schedule_holds(jobs: List[Job], workers: Int, outcome: Result[Schedule, SchedError]) -> Bool {
+    match outcome {
+        Err(_) => true
+        Ok(s) => {
+            let work = total_work(jobs)
+            s.workers == workers && is_valid_schedule(jobs, s) && s.makespan >= critical_path(jobs) && s.makespan <= work && s.makespan * workers >= work
+        }
+    }
+}
+
+private fn ready_before(a: ReadyJob, b: ReadyJob) -> Bool {
+    a.priority > b.priority || (a.priority == b.priority && a.seq < b.seq)
+}
+
+private fn running_before(a: RunningJob, b: RunningJob) -> Bool {
+    a.t1 < b.t1 || (a.t1 == b.t1 && a.worker < b.worker)
+}
+
+// Event-driven simulation; `jobs` must have passed `validate_jobs`.
+private fn simulate(jobs: List[Job], workers: Int) -> Schedule {
+    let graph = dep_graph(jobs)
+    var waiting = graph.waiting
+    var ready = heap_new(ready_before)
+    for (i, j) in enumerate(jobs) {
+        if waiting[i] == 0 {
+            ready = heap_push(ready, ReadyJob(priority: j.priority, seq: i))
+        }
+    }
+    var idle = heap_from_list(range(0, workers), fn(a, b) => a < b)
+    var running = heap_new(running_before)
+    var slots: List[Slot] = []
+    var busy = map(range(0, workers), fn(w) => 0 * w)
+    var now = 0
+    while true {
+        // start as many ready jobs as there are idle workers
+        while heap_size(ready) > 0 && heap_size(idle) > 0 {
+            let seq = ready.items[0].seq
+            let worker = idle.items[0]
+            ready = heap_pop(ready)
+            idle = heap_pop(idle)
+            let j = jobs[seq]
+            slots = push(slots, Slot(worker: worker, job: j.name, t0: now, t1: now + j.duration))
+            busy[worker] += j.duration
+            running = heap_push(running, RunningJob(t1: now + j.duration, worker: worker, seq: seq))
+        }
+        if heap_size(running) == 0 {
+            break
+        }
+        // advance to the next completion and release everything ending then
+        now = running.items[0].t1
+        while heap_size(running) > 0 && running.items[0].t1 == now {
+            let done = running.items[0]
+            running = heap_pop(running)
+            idle = heap_push(idle, done.worker)
+            for k in graph.dependents[done.seq] {
+                waiting[k] -= 1
+                if waiting[k] == 0 {
+                    ready = heap_push(ready, ReadyJob(priority: jobs[k].priority, seq: k))
+                }
+            }
+        }
+    }
+    Schedule(workers: workers, slots: slots, makespan: now, busy: busy)
+}
+
+private fn must(jobs: List[Job], workers: Int) -> Schedule {
+    match schedule(jobs, workers) {
+        Ok(s) => s
+        Err(e) => panic(describe_sched_error(e))
+    }
+}
+
+private fn order(s: Schedule) -> List[Str] {
+    map(s.slots, fn(slot) => slot.job)
+}
+
+private fn diamond() -> List[Job] {
+    [job("a", 1, 2, []), job("b", 1, 3, ["a"]), job("c", 5, 4, ["a"]), job("d", 1, 1, ["b", "c"])]
+}
+
+test "no jobs: empty schedule, zero utilisation" {
+    let s = must([], 3)
+    assert s == Schedule(workers: 3, slots: [], makespan: 0, busy: [0, 0, 0])
+    assert utilisation(s) == [0.0, 0.0, 0.0]
+}
+
+test "one worker runs by priority" {
+    let s = must([job("low", 1, 2, []), job("high", 9, 3, []), job("mid", 5, 1, [])], 1)
+    assert s.slots == [Slot(worker: 0, job: "high", t0: 0, t1: 3), Slot(worker: 0, job: "mid", t0: 3, t1: 4), Slot(worker: 0, job: "low", t0: 4, t1: 6)]
+    assert s.makespan == 6
+    assert utilisation(s) == [1.0]
+}
+
+test "ties in priority run in input order" {
+    let s = must([job("x", 3, 1, []), job("y", 3, 1, []), job("z", 3, 1, []), job("w", 4, 1, [])], 1)
+    assert order(s) == ["w", "x", "y", "z"]
+}
+
+test "ties: lowest idle worker gets the first job" {
+    let s = must([job("x", 3, 2, []), job("y", 3, 2, []), job("z", 3, 2, [])], 2)
+    assert s.slots == [Slot(worker: 0, job: "x", t0: 0, t1: 2), Slot(worker: 1, job: "y", t0: 0, t1: 2), Slot(worker: 0, job: "z", t0: 2, t1: 4)]
+    assert s.busy == [4, 2]
+    assert utilisation(s) == [1.0, 0.5]
+}
+
+test "a dependency beats priority" {
+    let s = must([job("late", 9, 1, ["early"]), job("early", 1, 1, []), job("other", 5, 1, [])], 1)
+    assert order(s) == ["other", "early", "late"]
+}
+
+test "diamond on one worker and on many" {
+    let one = must(diamond(), 1)
+    assert order(one) == ["a", "c", "b", "d"]
+    assert one.makespan == 10
+    let two = must(diamond(), 2)
+    assert two.slots == [Slot(worker: 0, job: "a", t0: 0, t1: 2), Slot(worker: 0, job: "c", t0: 2, t1: 6), Slot(worker: 1, job: "b", t0: 2, t1: 5), Slot(worker: 0, job: "d", t0: 6, t1: 7)]
+    assert two.makespan == 7
+    assert critical_path(diamond()) == 7
+}
+
+test "more workers never needed than jobs: makespan equals critical path" {
+    let jobs = diamond()
+    assert must(jobs, 4).makespan == critical_path(jobs)
+    assert must(jobs, 50).makespan == critical_path(jobs)
+    assert must(jobs, 50).busy == concat([7, 3, 0, 0], map(range(4, 50), fn(w) => 0 * w))
+}
+
+test "independent jobs: one worker vs many" {
+    let jobs = map(range(0, 12), fn(i) => job("j{i}", i % 3, 1 + i % 4, []))
+    assert must(jobs, 1).makespan == total_work(jobs)
+    assert must(jobs, 12).makespan == 4
+    let three = must(jobs, 3)
+    assert three.makespan >= 10 && three.makespan < total_work(jobs)
+    assert is_valid_schedule(jobs, three)
+}
+
+test "unknown dependency is reported with both names" {
+    let r = schedule([job("a", 1, 1, []), job("b", 1, 1, ["a", "ghost"])], 2)
+    assert r == Err(UnknownDep("b", "ghost"))
+    assert describe_sched_error(UnknownDep("b", "ghost")) == "job 'b' depends on unknown job 'ghost'"
+}
+
+test "cycle of three is reported in dependency order" {
+    let jobs = [job("start", 1, 1, []), job("a", 1, 1, ["start", "c"]), job("b", 1, 1, ["a"]), job("c", 1, 1, ["b"])]
+    assert find_cycle(jobs) == Some(["a", "c", "b", "a"])
+    assert schedule(jobs, 2) == Err(Cycle(["a", "c", "b", "a"]))
+    assert describe_sched_error(Cycle(["a", "c", "b", "a"])) == "dependency cycle: a -> c -> b -> a"
+}
+
+test "a job that depends on itself is a cycle" {
+    assert schedule([job("solo", 1, 1, ["solo"])], 1) == Err(Cycle(["solo", "solo"]))
+}
+
+test "a cycle reached through a tail excludes the tail" {
+    let jobs = [job("tail", 1, 1, ["p"]), job("p", 1, 1, ["q"]), job("q", 1, 1, ["p"])]
+    assert find_cycle(jobs) == Some(["p", "q", "p"])
+}
+
+test "no cycle in a diamond or with shared dependencies" {
+    assert find_cycle(diamond()) == None
+    assert find_cycle([job("a", 1, 1, ["b", "c"]), job("b", 1, 1, ["c"]), job("c", 1, 1, [])]) == None
+}
+
+test "duplicate names and bad durations are refused" {
+    assert schedule([job("a", 1, 1, []), job("a", 2, 2, [])], 1) == Err(DuplicateJob("a"))
+    assert schedule([job("a", 1, 0, [])], 1) == Err(BadDuration("a", 0))
+}
+
+test "is_valid_schedule rejects overlap, early start and wrong totals" {
+    let jobs = [job("a", 1, 2, []), job("b", 1, 2, ["a"])]
+    let good = must(jobs, 1)
+    assert is_valid_schedule(jobs, good)
+    let overlap = Schedule(..good, slots: [Slot(worker: 0, job: "a", t0: 0, t1: 2), Slot(worker: 0, job: "b", t0: 1, t1: 3)], makespan: 3)
+    assert !is_valid_schedule(jobs, overlap)
+    let early = Schedule(workers: 2, slots: [Slot(worker: 0, job: "a", t0: 0, t1: 2), Slot(worker: 1, job: "b", t0: 0, t1: 2)], makespan: 2, busy: [2, 2])
+    assert !is_valid_schedule(jobs, early)
+    assert !is_valid_schedule(jobs, Schedule(..good, makespan: 5))
+    assert !is_valid_schedule(jobs, Schedule(..good, busy: [3]))
+    assert !is_valid_schedule(jobs, Schedule(..good, slots: pop(good.slots)))
+}
+
+test "slots_of gives one worker's jobs in time order" {
+    let s = must(diamond(), 2)
+    assert map(slots_of(s, 0), fn(slot) => slot.job) == ["a", "c", "d"]
+    assert map(slots_of(s, 1), fn(slot) => slot.job) == ["b"]
+}
+
+test "a long chain needs no parallelism" {
+    let jobs = map(range(0, 40), fn(i) => job("s{i}", 0, 2, if i == 0 { [] } else { ["s{i - 1}"] }))
+    let s = must(jobs, 3)
+    assert s.makespan == 80
+    assert s.busy == [80, 0, 0]
+}
+
+test "cycle search copes with a 20000-job chain listed backwards" {
+    let chain = map(range(0, 20000), fn(i) => job("s{i}", 0, 1, if i == 19999 { [] } else { ["s{i + 1}"] }))
+    assert find_cycle(chain) == None
+    assert critical_path(chain) == 20000
+    let closed = push(slice(chain, 0, 19999), job("s19999", 0, 1, ["s0"]))
+    match find_cycle(closed) {
+        Some(path) => assert len(path) == 20001 && path[0] == "s0" && path[1] == "s1" && path[20000] == "s0"
+        None => panic("the cycle was not found")
+    }
+}
+
+test "wide fan-in and fan-out on three workers" {
+    let middle = map(range(0, 30), fn(i) => job("m{i}", i % 4, 1 + i % 3, ["src"]))
+    let jobs = concat([job("src", 0, 2, [])], push(middle, job("sink", 0, 1, job_names(middle))))
+    let s = must(jobs, 3)
+    assert s.slots[0] == Slot(worker: 0, job: "src", t0: 0, t1: 2)
+    assert map(slice(s.slots, 1, 4), fn(slot) => slot.job) == ["m3", "m7", "m11"]
+    assert last(s.slots) == Some(Slot(worker: 0, job: "sink", t0: s.makespan - 1, t1: s.makespan))
+    // 60 units of middle work on 3 workers need at least 20; greedy takes 21
+    assert s.makespan == 2 + 21 + 1
+    assert s.busy == [24, 20, 19]
+}
+
+test "zero workers breaks the contract of schedule" fails R0004 {
+    let _ = schedule(diamond(), 0)
+}
+
+test "critical_path refuses a cyclic job list" fails R0004 {
+    let _ = critical_path([job("p", 1, 1, ["q"]), job("q", 1, 1, ["p"])])
+}
+
+test "utilisation refuses busy time beyond the makespan" fails R0004 {
+    let _ = utilisation(Schedule(workers: 1, slots: [], makespan: 3, busy: [4]))
+}
+
+test "slots_of refuses a worker that does not exist" fails R0004 {
+    let _ = slots_of(must(diamond(), 2), 2)
+}

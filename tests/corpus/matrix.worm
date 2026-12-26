@@ -1,0 +1,101 @@
+// Matrix multiplication and transpose on List[List[Int]].
+
+fn rows(m: List[List[Int]]) -> Int { len(m) }
+
+fn cols(m: List[List[Int]]) -> Int {
+    if len(m) == 0 { 0 } else { len(m[0]) }
+}
+
+// Every row has the same length and there is at least one row and column.
+fn is_rect(m: List[List[Int]]) -> Bool {
+    len(m) > 0 && len(m[0]) > 0 && all(m, fn(r) => len(r) == len(m[0]))
+}
+
+fn transpose(m: List[List[Int]]) -> List[List[Int]]
+    requires is_rect(m)
+    ensures rows(result) == cols(m)
+    ensures cols(result) == rows(m)
+{
+    var out: List[List[Int]] = []
+    for j in range(0, cols(m)) {
+        var row: List[Int] = []
+        for i in range(0, rows(m)) {
+            row = push(row, m[i][j])
+        }
+        out = push(out, row)
+    }
+    out
+}
+
+fn multiply(a: List[List[Int]], b: List[List[Int]]) -> List[List[Int]]
+    requires is_rect(a)
+    requires is_rect(b)
+    requires cols(a) == rows(b)
+    ensures rows(result) == rows(a)
+    ensures cols(result) == cols(b)
+{
+    var out: List[List[Int]] = []
+    for i in range(0, rows(a)) {
+        var row: List[Int] = []
+        for j in range(0, cols(b)) {
+            var sum = 0
+            for k in range(0, cols(a)) {
+                sum += a[i][k] * b[k][j]
+            }
+            row = push(row, sum)
+        }
+        out = push(out, row)
+    }
+    out
+}
+
+fn identity(n: Int) -> List[List[Int]]
+    requires n > 0
+    ensures rows(result) == n
+{
+    map(range(0, n), fn(i) => map(range(0, n), fn(j) => if i == j { 1 } else { 0 }))
+}
+
+fn show(m: List[List[Int]]) -> Str {
+    join(map(m, fn(r) => join(map(r, fn(x) => str(x)), " ")), "\n")
+}
+
+fn main() ! io {
+    let a = [[1, 2, 3], [4, 5, 6]]
+    let b = [[7, 8], [9, 10], [11, 12]]
+    print("a * b =")
+    print(show(multiply(a, b)))
+    print("transpose(a) =")
+    print(show(transpose(a)))
+}
+
+test "transpose" {
+    assert transpose([[1, 2, 3], [4, 5, 6]]) == [[1, 4], [2, 5], [3, 6]]
+    assert transpose([[1]]) == [[1]]
+    assert transpose(transpose([[1, 2], [3, 4]])) == [[1, 2], [3, 4]]
+}
+
+test "multiply" {
+    let a = [[1, 2, 3], [4, 5, 6]]
+    let b = [[7, 8], [9, 10], [11, 12]]
+    assert multiply(a, b) == [[58, 64], [139, 154]]
+}
+
+test "identity is neutral" {
+    let a = [[1, 2], [3, 4]]
+    assert multiply(a, identity(2)) == a
+    assert multiply(identity(2), a) == a
+}
+
+test "transpose of a product" {
+    let a = [[1, 2], [3, 4], [5, 6]]
+    let b = [[1, 0, 2], [0, 1, 3]]
+    assert transpose(multiply(a, b)) == multiply(transpose(b), transpose(a))
+}
+
+test "dimension helpers" {
+    assert rows([[1, 2, 3], [4, 5, 6]]) == 2
+    assert cols([[1, 2, 3], [4, 5, 6]]) == 3
+    assert is_rect([[1, 2], [3, 4]])
+    assert !is_rect([[1, 2], [3]])
+}

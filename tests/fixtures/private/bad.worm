@@ -1,0 +1,10 @@
+import "lib/a.worm"
+
+private struct Str { x: Int }
+
+fn f(m: Int2) -> Int {
+    let w = Wave(n: 1, tag: "")
+    match Quoted(1) {
+        Quoted(_) => 1
+    }
+}

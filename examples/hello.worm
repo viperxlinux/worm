@@ -1,0 +1,12 @@
+// The smallest useful Worm program.
+fn greet(name: Str) -> Str {
+    "Hello, {name}!"
+}
+
+fn main() ! io {
+    print(greet("world"))
+}
+
+test "greet builds a greeting" {
+    assert greet("Worm") == "Hello, Worm!"
+}

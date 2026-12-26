@@ -1,0 +1,18 @@
+import "lib/b.worm"
+import "lib/a.worm"
+
+enum Tree { Leaf, Oak }
+
+fn kind(t: Tree) -> Int {
+    match t {
+        Leaf => 0
+        Oak => 1
+    }
+}
+
+fn main() ! io {
+    let t = leak()
+    print(show_leak(t))
+    print("{t} {[t, t]} {t == leak()}")
+    print(kind(Oak))
+}

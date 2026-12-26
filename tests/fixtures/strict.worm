@@ -1,0 +1,48 @@
+// expect: E0507 E0507 E0507 E0401 E0401 E0207 E0402 E0206 E0101 E0508 E0401
+enum E { A(Int), B }
+
+fn drops() -> Int {
+    var xs = [1, 2, 3]
+    xs.push(5)
+    let n = 5
+    -3
+    if n > 1 { "a" }
+    n
+}
+
+fn holes(o: Option[E], p: (Bool, Bool)) -> Int {
+    let a = match o {
+        Some(A(0)) => 0
+        Some(B) => 1
+        None => 2
+    }
+    let b = match p {
+        (true, _) => 1
+        (false, true) => 2
+    }
+    a + b
+}
+
+fn fixed(total: Int) -> Int {
+    let sum = total
+    sum = sum + 1
+    let (x, Some(y)) = (1, Some(2))
+    let z: Str = if total > 1 { "a" }
+    sum + x + y
+}
+
+test "same" { assert true }
+test "same" { assert true }
+
+fn unused() -> Int {
+    let total = 5
+    let _ignored = 6
+    7
+}
+
+fn guard_does_not_cover(n: Option[Int]) -> Int {
+    match n {
+        Some(x) if x > 0 => x
+        None => 0
+    }
+}

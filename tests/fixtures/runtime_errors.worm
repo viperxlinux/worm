@@ -1,0 +1,16 @@
+// expect-test: R0003 R0006 R0008
+fn div(a: Int, b: Int) -> Int
+    requires b != 0
+{
+    a / b
+}
+fn fact(n: Int) -> Int { n * fact(n - 1) }
+fn main() ! io {
+    let xs = [1, 2, 3]
+    print(div(10, len(xs) - 3))
+}
+test "idx" { let xs = [1]
+  assert xs[3] == 1 }
+test "cmp" { assert div(7, 2) == 4 }
+test "ovf" { assert fact(3) == 6 }
+test "ok" { assert 1 + 1 == 2 }

@@ -1,0 +1,253 @@
+// eval.worm - environment-passing evaluator for Tiny.
+import "parser.worm"
+
+enum Value {
+    VInt(Int)
+    VBool(Bool)
+    VClosure(Closure)
+}
+
+// `self_name` is set when a lambda is bound by `let`, which makes it recursive.
+struct Closure { param: Str, body: Expr, env: Map[Str, Value], self_name: Option[Str] }
+
+enum EvalError {
+    Unbound(Str)
+    TypeMismatch(Str, Str, Str)     // operation, expected, found
+    DivByZero
+    Overflow(Str)
+    NotCallable(Str)
+    TooDeep(Int)
+}
+
+enum TinyError {
+    ParseFailed(ParseError)
+    EvalFailed(EvalError)
+}
+
+fn int_max() -> Int { 9223372036854775807 }
+fn max_depth() -> Int { 3000 }
+
+fn type_name(v: Value) -> Str {
+    match v {
+        VInt(_) => "Int"
+        VBool(_) => "Bool"
+        VClosure(_) => "Function"
+    }
+}
+
+fn show_value(v: Value) -> Str {
+    match v {
+        VInt(n) => str(n)
+        VBool(b) => str(b)
+        VClosure(c) => "<fn {c.param}>"
+    }
+}
+
+fn checked_add(a: Int, b: Int) -> Result[Int, EvalError] {
+    if (b > 0 && a > int_max() - b) || (b < 0 && a < -int_max() - 1 - b) {
+        Err(Overflow("+"))
+    } else {
+        Ok(a + b)
+    }
+}
+
+fn checked_sub(a: Int, b: Int) -> Result[Int, EvalError] {
+    if (b < 0 && a > int_max() + b) || (b > 0 && a < -int_max() - 1 + b) {
+        Err(Overflow("-"))
+    } else {
+        Ok(a - b)
+    }
+}
+
+fn checked_mul(a: Int, b: Int) -> Result[Int, EvalError] {
+    if a == 0 || b == 0 { return Ok(0) }
+    // Conservative: the most negative Int is treated as overflowing.
+    if a < -int_max() || b < -int_max() { return Err(Overflow("*")) }
+    if abs(a) > int_max() / abs(b) { Err(Overflow("*")) } else { Ok(a * b) }
+}
+
+fn safe_div(a: Int, b: Int) -> Int
+    requires b != 0
+    ensures abs(result) <= abs(a)
+{
+    a / b
+}
+
+fn checked_div(a: Int, b: Int) -> Result[Int, EvalError] {
+    if b == 0 { return Err(DivByZero) }
+    if a < -int_max() && b == -1 { return Err(Overflow("/")) }
+    Ok(safe_div(a, b))
+}
+
+fn int_op(op: BinOp, x: Int, y: Int) -> Result[Value, EvalError] {
+    match op {
+        Add => Ok(VInt(checked_add(x, y)?))
+        Sub => Ok(VInt(checked_sub(x, y)?))
+        Mul => Ok(VInt(checked_mul(x, y)?))
+        Div => Ok(VInt(checked_div(x, y)?))
+        Lt => Ok(VBool(x < y))
+        Le => Ok(VBool(x <= y))
+        Gt => Ok(VBool(x > y))
+        Ge => Ok(VBool(x >= y))
+        Eq => Ok(VBool(x == y))
+        Ne => Ok(VBool(x != y))
+    }
+}
+
+fn apply_binop(op: BinOp, a: Value, b: Value) -> Result[Value, EvalError] {
+    match (op, a, b) {
+        (_, VInt(x), VInt(y)) => int_op(op, x, y)
+        (Eq, VBool(x), VBool(y)) => Ok(VBool(x == y))
+        (Ne, VBool(x), VBool(y)) => Ok(VBool(x != y))
+        (_, VInt(_), other) => Err(TypeMismatch(show_op(op), "Int", type_name(other)))
+        (_, other, _) => Err(TypeMismatch(show_op(op), "Int", type_name(other)))
+    }
+}
+
+fn eval(e: Expr, env: Map[Str, Value], depth: Int) -> Result[Value, EvalError]
+    requires depth >= 0
+{
+    if depth > max_depth() { return Err(TooDeep(depth)) }
+    match e {
+        ENum(n) => Ok(VInt(n))
+        EBool(b) => Ok(VBool(b))
+        EVar(name) => ok_or(get(env, name), Unbound(name))
+        ENeg(inner) => match eval(inner, env, depth + 1)? {
+            VInt(n) => Ok(VInt(checked_sub(0, n)?))
+            other => Err(TypeMismatch("negation", "Int", type_name(other)))
+        }
+        EBin(op, l, r) => {
+            let a = eval(l, env, depth + 1)?
+            let b = eval(r, env, depth + 1)?
+            apply_binop(op, a, b)
+        }
+        ELet(name, bound, body) => {
+            let v = match eval(bound, env, depth + 1)? {
+                VClosure(c) => if is_none(c.self_name) {
+                    VClosure(Closure(..c, self_name: Some(name)))
+                } else {
+                    VClosure(c)
+                }
+                other => other
+            }
+            eval(body, insert(env, name, v), depth + 1)
+        }
+        EIf(cond, yes, no) => match eval(cond, env, depth + 1)? {
+            VBool(true) => eval(yes, env, depth + 1)
+            VBool(false) => eval(no, env, depth + 1)
+            other => Err(TypeMismatch("if", "Bool", type_name(other)))
+        }
+        ELam(param, body) => Ok(VClosure(Closure(param: param, body: body, env: env, self_name: None)))
+        EApp(f, arg) => {
+            let fv = eval(f, env, depth + 1)?
+            let av = eval(arg, env, depth + 1)?
+            apply(fv, av, depth + 1)
+        }
+    }
+}
+
+fn apply(f: Value, arg: Value, depth: Int) -> Result[Value, EvalError]
+    requires depth >= 0
+{
+    match f {
+        VClosure(c) => {
+            let base = match c.self_name {
+                Some(name) => insert(c.env, name, f)
+                None => c.env
+            }
+            eval(c.body, insert(base, c.param, arg), depth + 1)
+        }
+        other => Err(NotCallable(type_name(other)))
+    }
+}
+
+fn eval_in(src: Str, env: Map[Str, Value]) -> Result[Value, TinyError] {
+    let e = map_err(parse_program(src), fn(pe) => ParseFailed(pe))?
+    map_err(eval(e, env, 0), fn(ee) => EvalFailed(ee))
+}
+
+fn run_tiny(src: Str) -> Result[Value, TinyError] {
+    eval_in(src, Map())
+}
+
+fn show_eval_error(e: EvalError) -> Str {
+    match e {
+        Unbound(name) => "unbound variable '{name}'"
+        TypeMismatch(what, expected, found) => "type mismatch in {what}: expected {expected}, found {found}"
+        DivByZero => "division by zero"
+        Overflow(op) => "integer overflow in '{op}'"
+        NotCallable(found) => "cannot call a value of type {found}"
+        TooDeep(d) => "recursion too deep (more than {d - 1} nested evaluations)"
+    }
+}
+
+fn show_tiny_error(e: TinyError) -> Str {
+    match e {
+        ParseFailed(pe) => show_parse_error(pe)
+        EvalFailed(ee) => "runtime error: " + show_eval_error(ee)
+    }
+}
+
+fn result_text(r: Result[Value, TinyError]) -> Str {
+    match r {
+        Ok(v) => show_value(v)
+        Err(e) => show_tiny_error(e)
+    }
+}
+
+test "arithmetic and comparison" {
+    assert run_tiny("1 + 2 * 3") == Ok(VInt(7))
+    assert run_tiny("(1 + 2) * 3 - 10 / 4") == Ok(VInt(7))
+    assert run_tiny("-7 / 2") == Ok(VInt(-3))
+    assert run_tiny("3 <= 3") == Ok(VBool(true))
+    assert run_tiny("true != false") == Ok(VBool(true))
+}
+
+test "let and shadowing" {
+    assert run_tiny("let x = 2 in let y = x * x in let x = 10 in x + y") == Ok(VInt(14))
+}
+
+test "closures capture their environment" {
+    assert run_tiny("let add = \\a -> \\b -> a + b in let inc = add 1 in inc 41") == Ok(VInt(42))
+    assert run_tiny("let x = 1 in let f = \\y -> x + y in let x = 100 in f 1") == Ok(VInt(2))
+    assert result_text(run_tiny("\\q -> q")) == "<fn q>"
+}
+
+test "let-bound lambdas are recursive" {
+    assert run_tiny("let fact = \\n -> if n <= 1 then 1 else n * fact (n - 1) in fact 10") == Ok(VInt(3628800))
+    assert run_tiny("let fib = \\n -> if n < 2 then n else fib (n - 1) + fib (n - 2) in fib 15") == Ok(VInt(610))
+    // an alias keeps the original recursive name
+    assert run_tiny("let f = \\n -> if n == 0 then 0 else 1 + f (n - 1) in let g = f in g 5") == Ok(VInt(5))
+}
+
+test "typed runtime errors" {
+    assert run_tiny("y + 1") == Err(EvalFailed(Unbound("y")))
+    assert run_tiny("1 / (2 - 2)") == Err(EvalFailed(DivByZero))
+    assert run_tiny("1 + true") == Err(EvalFailed(TypeMismatch("+", "Int", "Bool")))
+    assert run_tiny("true < 1") == Err(EvalFailed(TypeMismatch("<", "Int", "Bool")))
+    assert run_tiny("if 1 then 2 else 3") == Err(EvalFailed(TypeMismatch("if", "Bool", "Int")))
+    assert run_tiny("3 4") == Err(EvalFailed(NotCallable("Int")))
+    assert run_tiny("9223372036854775807 + 1") == Err(EvalFailed(Overflow("+")))
+    assert run_tiny("4611686018427387904 * 2") == Err(EvalFailed(Overflow("*")))
+}
+
+test "runaway recursion becomes a Tiny error, not a crash" {
+    let r = run_tiny("let loop = \\n -> loop (n + 1) in loop 0")
+    match r {
+        Err(EvalFailed(TooDeep(_))) => assert true
+        other => panic("expected TooDeep, got {result_text(other)}")
+    }
+}
+
+test "checked arithmetic helpers" {
+    assert checked_add(1, 2) == Ok(3)
+    assert checked_sub(-int_max(), 2) == Err(Overflow("-"))
+    assert checked_mul(-3, 4) == Ok(-12)
+    assert checked_div(7, 0) == Err(DivByZero)
+    assert safe_div(-7, 2) == -3
+}
+
+test "error messages" {
+    assert result_text(run_tiny("foo")) == "runtime error: unbound variable 'foo'"
+    assert result_text(run_tiny("let x = in 1")) == "parse error at 1:9: expected an expression, found keyword 'in'"
+}

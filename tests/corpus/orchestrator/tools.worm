@@ -1,0 +1,255 @@
+// Tool registry. A tool's function is wrapped in `ToolFn`, whose variant
+// records, in its type, which effects the function may perform.
+import "json.worm"
+
+enum ToolError {
+    MissingArg(Str)
+    WrongType(Str, Str, Str)     // argument, expected type, actual type
+    Failed(Str)
+    NeedsEffect(Str)             // refused: the caller did not grant this effect
+}
+
+enum ToolFn {
+    PureFn(Fn(Json) -> Result[Json, ToolError])
+    IoFn(Fn(Json) -> Result[Json, ToolError] ! io)
+    FsFn(Fn(Json) -> Result[Json, ToolError] ! fs)
+}
+
+struct Tool { name: Str, description: Str, run: ToolFn }
+
+struct Registry { tools: Map[Str, Tool] }
+
+fn empty_registry() -> Registry {
+    let tools: Map[Str, Tool] = Map()
+    Registry(tools: tools)
+}
+
+// Adds a tool. Names are unique and non-empty.
+fn register(reg: Registry, tool: Tool) -> Registry
+    requires len(tool.name) > 0
+    requires !has(reg.tools, tool.name)
+    ensures len(result.tools) == len(reg.tools) + 1
+{
+    Registry(tools: insert(reg.tools, tool.name, tool))
+}
+
+fn find_tool(reg: Registry, name: Str) -> Option[Tool] {
+    get(reg.tools, name)
+}
+
+// The effects a tool needs, read off its ToolFn variant.
+fn tool_effects(t: Tool) -> List[Str] {
+    match t.run {
+        PureFn(_) => []
+        IoFn(_) => ["io"]
+        FsFn(_) => ["fs"]
+    }
+}
+
+fn is_pure(t: Tool) -> Bool {
+    len(tool_effects(t)) == 0
+}
+
+// Runs a tool without any effect. Effectful tools are refused, and the
+// checker guarantees it: this function has no `!`, so it cannot call them.
+fn call_pure(t: Tool, args: Json) -> Result[Json, ToolError] {
+    match t.run {
+        PureFn(f) => f(args)
+        IoFn(_) => Err(NeedsEffect("io"))
+        FsFn(_) => Err(NeedsEffect("fs"))
+    }
+}
+
+// Runs any tool.
+fn call_tool(t: Tool, args: Json) -> Result[Json, ToolError] ! io, fs {
+    match t.run {
+        PureFn(f) => f(args)
+        IoFn(f) => f(args)
+        FsFn(f) => f(args)
+    }
+}
+
+// ---- argument helpers ----
+
+fn arg(args: Json, name: Str) -> Result[Json, ToolError] {
+    ok_or(field(args, name), MissingArg(name))
+}
+
+fn arg_str(args: Json, name: Str) -> Result[Str, ToolError] {
+    match arg(args, name)? {
+        JStr(s) => Ok(s)
+        other => Err(WrongType(name, "string", type_name(other)))
+    }
+}
+
+fn arg_int(args: Json, name: Str) -> Result[Int, ToolError] {
+    match arg(args, name)? {
+        JInt(n) => Ok(n)
+        other => Err(WrongType(name, "integer", type_name(other)))
+    }
+}
+
+// ---- pure tools ----
+
+fn tool_add(args: Json) -> Result[Json, ToolError] {
+    let a = arg_int(args, "a")?
+    let b = arg_int(args, "b")?
+    Ok(JInt(a + b))
+}
+
+fn tool_div(args: Json) -> Result[Json, ToolError] {
+    let a = arg_int(args, "a")?
+    match arg_int(args, "b")? {
+        0 => Err(Failed("division by zero"))
+        b => Ok(JInt(a / b))
+    }
+}
+
+fn tool_upper(args: Json) -> Result[Json, ToolError] {
+    Ok(JStr(upper(arg_str(args, "text")?)))
+}
+
+fn tool_concat(args: Json) -> Result[Json, ToolError] {
+    match arg(args, "parts")? {
+        JArr(items) => {
+            var out = ""
+            for (i, item) in enumerate(items) {
+                match item {
+                    JStr(s) => { out += s }
+                    JInt(n) => { out += str(n) }
+                    other => return Err(WrongType("parts[{i}]", "string or integer", type_name(other)))
+                }
+            }
+            Ok(JStr(out))
+        }
+        other => Err(WrongType("parts", "array", type_name(other)))
+    }
+}
+
+fn tool_length(args: Json) -> Result[Json, ToolError] {
+    match arg(args, "value")? {
+        JStr(s) => Ok(JInt(len(s)))
+        JArr(items) => Ok(JInt(len(items)))
+        JObj(m) => Ok(JInt(len(m)))
+        other => Err(WrongType("value", "string, array or object", type_name(other)))
+    }
+}
+
+// ---- effectful tools ----
+
+fn tool_say(args: Json) -> Result[Json, ToolError] ! io {
+    let text = arg_str(args, "text")?
+    print("[say] {text}")
+    Ok(JNull)
+}
+
+fn tool_write_file(args: Json) -> Result[Json, ToolError] ! fs {
+    let path = arg_str(args, "path")?
+    let text = arg_str(args, "text")?
+    map_err(write_file(path, text), fn(e) => Failed(e))?
+    Ok(JInt(len(text)))
+}
+
+fn tool_read_file(args: Json) -> Result[Json, ToolError] ! fs {
+    let path = arg_str(args, "path")?
+    let text = map_err(read_file(path), Failed)?
+    Ok(JStr(text))
+}
+
+fn default_registry() -> Registry
+    ensures len(result.tools) == 8
+{
+    let tools = [
+        Tool(name: "add", description: "a + b for two integers", run: PureFn(tool_add)),
+        Tool(name: "div", description: "a / b for two integers, b != 0", run: PureFn(tool_div)),
+        Tool(name: "upper", description: "upper-case `text`", run: PureFn(tool_upper)),
+        Tool(name: "concat", description: "join the strings/integers in `parts`", run: PureFn(tool_concat)),
+        Tool(name: "length", description: "length of `value`", run: PureFn(tool_length)),
+        Tool(name: "say", description: "print `text`", run: IoFn(tool_say)),
+        Tool(name: "write_file", description: "write `text` to `path`", run: FsFn(tool_write_file)),
+        Tool(name: "read_file", description: "read the file at `path`", run: FsFn(tool_read_file))
+    ]
+    fold(tools, empty_registry(), register)
+}
+
+// One line per tool: name, effects, description.
+fn describe_tools(reg: Registry) -> List[Str] {
+    map(values(reg.tools), fn(t) => {
+        let fx = if is_pure(t) { "pure" } else { "! " + join(tool_effects(t), ", ") }
+        "{pad_right(t.name, 11, " ")} {pad_right(fx, 5, " ")} {t.description}"
+    })
+}
+
+test "pure tools compute" {
+    let reg = default_registry()
+    assert tool_add(obj([("a", JInt(2)), ("b", JInt(3))])) == Ok(JInt(5))
+    assert tool_upper(obj([("text", JStr("hi"))])) == Ok(JStr("HI"))
+    assert tool_concat(obj([("parts", JArr([JStr("n="), JInt(4)]))])) == Ok(JStr("n=4"))
+    assert tool_length(obj([("value", JStr("four"))])) == Ok(JInt(4))
+    assert len(reg.tools) == 8
+}
+
+test "argument errors are typed" {
+    assert tool_add(obj([("a", JInt(2))])) == Err(MissingArg("b"))
+    assert tool_add(obj([("a", JInt(2)), ("b", JStr("x"))])) == Err(WrongType("b", "integer", "string"))
+    assert tool_add(JNull) == Err(MissingArg("a"))
+    assert tool_concat(obj([("parts", JArr([JStr("a"), JNull]))])) ==
+        Err(WrongType("parts[1]", "string or integer", "null"))
+    assert tool_div(obj([("a", JInt(1)), ("b", JInt(0))])) == Err(Failed("division by zero"))
+}
+
+test "effects are visible in the registry" {
+    let reg = default_registry()
+    let pure_names = map(filter(values(reg.tools), is_pure), fn(t) => t.name)
+    assert pure_names == ["add", "concat", "div", "length", "upper"]
+    match find_tool(reg, "say") {
+        Some(t) => assert tool_effects(t) == ["io"]
+        None => panic("say is missing")
+    }
+    match find_tool(reg, "read_file") {
+        Some(t) => assert tool_effects(t) == ["fs"]
+        None => panic("read_file is missing")
+    }
+}
+
+test "call_pure refuses effectful tools without running them" {
+    let reg = default_registry()
+    match (find_tool(reg, "say"), find_tool(reg, "write_file"), find_tool(reg, "add")) {
+        (Some(say), Some(wf), Some(add)) => {
+            assert call_pure(say, obj([("text", JStr("x"))])) == Err(NeedsEffect("io"))
+            assert call_pure(wf, JNull) == Err(NeedsEffect("fs"))
+            assert call_pure(add, obj([("a", JInt(1)), ("b", JInt(1))])) == Ok(JInt(2))
+        }
+        _ => panic("tools are missing")
+    }
+}
+
+test "call_tool runs an fs tool and reports its failure" ! io, fs {
+    let reg = default_registry()
+    match find_tool(reg, "read_file") {
+        Some(t) => {
+            let r = call_tool(t, obj([("path", JStr("/nonexistent/worm/file"))]))
+            match r {
+                Err(Failed(_)) => assert true
+                other => panic("unexpected: {other}")
+            }
+        }
+        None => panic("read_file is missing")
+    }
+}
+
+test "register rejects a duplicate name" fails R0004 {
+    let reg = default_registry()
+    let _ = register(reg, Tool(name: "add", description: "again", run: PureFn(tool_add)))
+}
+
+test "register rejects an empty name" fails R0004 {
+    let _ = register(empty_registry(), Tool(name: "", description: "anonymous", run: PureFn(tool_add)))
+}
+
+test "describe_tools" {
+    let lines = describe_tools(default_registry())
+    assert len(lines) == 8
+    assert lines[0] == "add         pure  a + b for two integers"
+    assert lines[5] == "say         ! io  print `text`"
+}

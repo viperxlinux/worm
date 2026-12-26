@@ -1,0 +1,12 @@
+[package]
+name = "worm"
+version = "0.10.0"
+edition = "2021"
+description = "Worm: a programming language designed to be written, checked and repaired by AI agents"
+
+[[bin]]
+name = "worm"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3

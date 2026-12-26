@@ -1,0 +1,154 @@
+// Cell addresses. A cell is identified by one Int key (row-major), so a
+// Map[Int, _] keyed by it iterates row by row, left to right.
+
+fn max_cols() -> Int { 702 }
+
+fn max_rows() -> Int { 1_000_000 }
+
+private fn stride() -> Int { 1024 }
+
+// Key of the cell in 0-based column `col` and 0-based row `row`.
+fn cell_key(col: Int, row: Int) -> Int
+    requires col >= 0 && col < max_cols()
+    requires row >= 0 && row < max_rows()
+    ensures key_col(result) == col && key_row(result) == row
+{
+    row * stride() + col
+}
+
+fn key_col(key: Int) -> Int { key % stride() }
+
+fn key_row(key: Int) -> Int { key / stride() }
+
+fn valid_key(key: Int) -> Bool {
+    key >= 0 && key_col(key) < max_cols() && key_row(key) < max_rows()
+}
+
+// 0 -> "A", 25 -> "Z", 26 -> "AA", 701 -> "ZZ".
+fn col_name(col: Int) -> Str
+    requires col >= 0
+    ensures len(result) >= 1
+{
+    var n = col + 1
+    var name = ""
+    while n > 0 {
+        name = chr(65 + (n - 1) % 26) + name
+        n = (n - 1) / 26
+    }
+    name
+}
+
+// Inverse of `col_name`; `letters` must be upper-case A-Z.
+fn col_index(letters: Str) -> Int
+    requires len(letters) >= 1 && len(letters) <= 8
+    requires all(chars(letters), is_upper_letter)
+    ensures result >= 0
+{
+    fold(chars(letters), 0, fn(acc, c) => acc * 26 + ord(c) - 64) - 1
+}
+
+fn is_upper_letter(c: Str) -> Bool { c >= "A" && c <= "Z" && len(c) == 1 }
+
+fn cell_name(key: Int) -> Str
+    requires valid_key(key)
+{
+    "{col_name(key_col(key))}{key_row(key) + 1}"
+}
+
+// The keys of the rectangle between two corners, row by row. The corners are
+// checked once; every key in between is then valid by construction.
+fn range_keys(top_left: Int, bottom_right: Int) -> List[Int]
+    requires valid_key(top_left) && valid_key(bottom_right)
+    requires key_col(top_left) <= key_col(bottom_right)
+    requires key_row(top_left) <= key_row(bottom_right)
+    ensures first(result) == Some(top_left) && last(result) == Some(bottom_right)
+{
+    let width = key_col(bottom_right) - key_col(top_left) + 1
+    var out: List[Int] = []
+    for row in range(0, key_row(bottom_right) - key_row(top_left) + 1) {
+        let row_start = top_left + row * stride()
+        for col in range(0, width) {
+            out = push(out, row_start + col)
+        }
+    }
+    out
+}
+
+// What a word such as `B12`, `$B$12`, `ZZZ1` or `total` means as a reference.
+enum RefName {
+    IsCell(Int)
+    OutOfSheet
+    NotACell
+}
+
+fn parse_cell_name(text: Str) -> RefName {
+    let cs = chars(upper(replace(text, "$", "")))
+    var i = 0
+    while i < len(cs) && is_upper_letter(cs[i]) {
+        i += 1
+    }
+    let letters = slice(cs, 0, i)
+    let digits = slice(cs, i, len(cs))
+    if len(letters) == 0 || len(digits) == 0 || !all(digits, is_ascii_digit) {
+        return NotACell
+    }
+    if len(letters) > 2 || len(digits) > 7 { return OutOfSheet }
+    let col = col_index(join(letters, ""))
+    let row = unwrap_or(ok(parse_int(join(digits, ""))), 0) - 1
+    if row < 0 || row >= max_rows() || col >= max_cols() { return OutOfSheet }
+    IsCell(cell_key(col, row))
+}
+
+private fn is_ascii_digit(c: Str) -> Bool { c >= "0" && c <= "9" && len(c) == 1 }
+
+fn cell_from_name(text: Str) -> Option[Int] {
+    match parse_cell_name(text) {
+        IsCell(key) => Some(key)
+        _ => None
+    }
+}
+
+test "column names" {
+    assert col_name(0) == "A"
+    assert col_name(25) == "Z"
+    assert col_name(26) == "AA"
+    assert col_name(701) == "ZZ"
+    assert col_index("A") == 0
+    assert col_index("AB") == 27
+    assert all(range(0, 702), fn(c) => col_index(col_name(c)) == c)
+}
+
+test "cell names round-trip" {
+    assert cell_name(cell_key(0, 0)) == "A1"
+    assert cell_name(cell_key(27, 98)) == "AB99"
+    assert parse_cell_name("AB99") == IsCell(cell_key(27, 98))
+    assert parse_cell_name("$c$7") == IsCell(cell_key(2, 6))
+    assert cell_from_name("B2") == Some(cell_key(1, 1))
+}
+
+test "words that are not cells" {
+    assert parse_cell_name("SUM") == NotACell
+    assert parse_cell_name("A1B") == NotACell
+    assert parse_cell_name("12") == NotACell
+    assert parse_cell_name("A0") == OutOfSheet
+    assert parse_cell_name("AAA1") == OutOfSheet
+    assert parse_cell_name("A1000001") == OutOfSheet
+    assert cell_from_name("A0") == None
+}
+
+test "cell_key rejects a column outside the sheet" fails R0004 {
+    let _ = cell_key(702, 0)
+}
+
+test "col_index rejects lower case" fails R0004 {
+    let _ = col_index("ab")
+}
+
+test "range_keys lists a rectangle row by row" {
+    assert map(range_keys(cell_key(1, 1), cell_key(2, 3)), cell_name) == ["B2", "C2", "B3", "C3", "B4", "C4"]
+    assert range_keys(cell_key(5, 5), cell_key(5, 5)) == [cell_key(5, 5)]
+}
+
+test "range_keys rejects corners in the wrong order" fails R0004 {
+    let _ = range_keys(cell_key(2, 2), cell_key(0, 0))
+}

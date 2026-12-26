@@ -1,0 +1,312 @@
+// parser.worm - recursive-descent parser: tokens -> Expr.
+import "lexer.worm"
+
+enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Lt
+    Le
+    Gt
+    Ge
+    Eq
+    Ne
+}
+
+enum Expr {
+    ENum(Int)
+    EBool(Bool)
+    EVar(Str)
+    ENeg(Expr)
+    EBin(BinOp, Expr, Expr)
+    ELet(Str, Expr, Expr)
+    EIf(Expr, Expr, Expr)
+    ELam(Str, Expr)
+    EApp(Expr, Expr)
+}
+
+enum ParseError {
+    LexFailed(LexError)
+    Unexpected(Str, TokKind, Pos)      // what was expected, what was found, where
+    Trailing(TokKind, Pos)
+}
+
+struct Parser { toks: List[Token], i: Int }
+
+fn cur(p: Parser) -> Token
+    requires p.i >= 0 && p.i < len(p.toks)
+{
+    p.toks[p.i]
+}
+
+// Moves one token forward but never past the final Eof.
+fn step(p: Parser) -> Parser
+    ensures result.i < len(p.toks)
+{
+    Parser(..p, i: min(p.i + 1, len(p.toks) - 1))
+}
+
+fn unexpected[T](p: Parser, wanted: Str) -> Result[T, ParseError] {
+    let t = cur(p)
+    Err(Unexpected(wanted, t.kind, t.pos))
+}
+
+fn expect(p: Parser, kind: TokKind) -> Result[Parser, ParseError] {
+    if cur(p).kind == kind { Ok(step(p)) } else { unexpected(p, show_kind(kind)) }
+}
+
+fn expect_ident(p: Parser) -> Result[(Str, Parser), ParseError] {
+    match cur(p).kind {
+        TIdent(name) => Ok((name, step(p)))
+        _ => unexpected(p, "an identifier")
+    }
+}
+
+fn parse_expr(p: Parser) -> Result[(Expr, Parser), ParseError] {
+    match cur(p).kind {
+        TKw("let") => {
+            let (name, p1) = expect_ident(step(p))?
+            let p2 = expect(p1, TOp("="))?
+            let (bound, p3) = parse_expr(p2)?
+            let p4 = expect(p3, TKw("in"))?
+            let (body, p5) = parse_expr(p4)?
+            Ok((ELet(name, bound, body), p5))
+        }
+        TKw("if") => {
+            let (cond, p1) = parse_expr(step(p))?
+            let (yes, p2) = parse_expr(expect(p1, TKw("then"))?)?
+            let (no, p3) = parse_expr(expect(p2, TKw("else"))?)?
+            Ok((EIf(cond, yes, no), p3))
+        }
+        TOp("\\") => {
+            let (param, p1) = expect_ident(step(p))?
+            let (body, p2) = parse_expr(expect(p1, TOp("->"))?)?
+            Ok((ELam(param, body), p2))
+        }
+        _ => parse_cmp(p)
+    }
+}
+
+fn cmp_op(k: TokKind) -> Option[BinOp] {
+    match k {
+        TOp("<") => Some(Lt)
+        TOp("<=") => Some(Le)
+        TOp(">") => Some(Gt)
+        TOp(">=") => Some(Ge)
+        TOp("==") => Some(Eq)
+        TOp("!=") => Some(Ne)
+        _ => None
+    }
+}
+
+// Comparisons do not chain: `a < b < c` is a Trailing error.
+fn parse_cmp(p: Parser) -> Result[(Expr, Parser), ParseError] {
+    let (lhs, p1) = parse_add(p)?
+    match cmp_op(cur(p1).kind) {
+        Some(op) => {
+            let (rhs, p2) = parse_add(step(p1))?
+            Ok((EBin(op, lhs, rhs), p2))
+        }
+        None => Ok((lhs, p1))
+    }
+}
+
+fn parse_add(p: Parser) -> Result[(Expr, Parser), ParseError] {
+    let (first_term, p1) = parse_mul(p)?
+    var lhs = first_term
+    var q = p1
+    while true {
+        let op = match cur(q).kind {
+            TOp("+") => Add
+            TOp("-") => Sub
+            _ => break
+        }
+        let (rhs, q2) = parse_mul(step(q))?
+        lhs = EBin(op, lhs, rhs)
+        q = q2
+    }
+    Ok((lhs, q))
+}
+
+fn parse_mul(p: Parser) -> Result[(Expr, Parser), ParseError] {
+    let (first_factor, p1) = parse_unary(p)?
+    var lhs = first_factor
+    var q = p1
+    while true {
+        let op = match cur(q).kind {
+            TOp("*") => Mul
+            TOp("/") => Div
+            _ => break
+        }
+        let (rhs, q2) = parse_unary(step(q))?
+        lhs = EBin(op, lhs, rhs)
+        q = q2
+    }
+    Ok((lhs, q))
+}
+
+fn parse_unary(p: Parser) -> Result[(Expr, Parser), ParseError] {
+    match cur(p).kind {
+        TOp("-") => {
+            let (inner, p1) = parse_unary(step(p))?
+            Ok((ENeg(inner), p1))
+        }
+        _ => parse_app(p)
+    }
+}
+
+fn starts_atom(k: TokKind) -> Bool {
+    match k {
+        TInt(_) => true
+        TIdent(_) => true
+        TKw(w) => w == "true" || w == "false"
+        TLParen => true
+        _ => false
+    }
+}
+
+// Application is juxtaposition and associates to the left: f a b == (f a) b.
+fn parse_app(p: Parser) -> Result[(Expr, Parser), ParseError] {
+    let (head, p1) = parse_atom(p)?
+    var callee = head
+    var q = p1
+    while starts_atom(cur(q).kind) {
+        let (arg, q2) = parse_atom(q)?
+        callee = EApp(callee, arg)
+        q = q2
+    }
+    Ok((callee, q))
+}
+
+fn parse_atom(p: Parser) -> Result[(Expr, Parser), ParseError] {
+    match cur(p).kind {
+        TInt(n) => Ok((ENum(n), step(p)))
+        TIdent(name) => Ok((EVar(name), step(p)))
+        TKw("true") => Ok((EBool(true), step(p)))
+        TKw("false") => Ok((EBool(false), step(p)))
+        TLParen => {
+            let (inner, p1) = parse_expr(step(p))?
+            let p2 = expect(p1, TRParen)?
+            Ok((inner, p2))
+        }
+        _ => unexpected(p, "an expression")
+    }
+}
+
+fn parse_program(src: Str) -> Result[Expr, ParseError] {
+    let toks = map_err(tokenize(src), fn(e) => LexFailed(e))?
+    let (e, p) = parse_expr(Parser(toks: toks, i: 0))?
+    let t = cur(p)
+    if t.kind != TEof { return Err(Trailing(t.kind, t.pos)) }
+    Ok(e)
+}
+
+fn show_op(op: BinOp) -> Str {
+    match op {
+        Add => "+"
+        Sub => "-"
+        Mul => "*"
+        Div => "/"
+        Lt => "<"
+        Le => "<="
+        Gt => ">"
+        Ge => ">="
+        Eq => "=="
+        Ne => "!="
+    }
+}
+
+// Fully parenthesised rendering, so precedence is visible in tests.
+fn show_expr(e: Expr) -> Str {
+    match e {
+        ENum(n) => str(n)
+        EBool(b) => str(b)
+        EVar(name) => name
+        ENeg(inner) => "(-{show_expr(inner)})"
+        EBin(op, l, r) => "({show_expr(l)} {show_op(op)} {show_expr(r)})"
+        ELet(name, bound, body) => "(let {name} = {show_expr(bound)} in {show_expr(body)})"
+        EIf(c, a, b) => "(if {show_expr(c)} then {show_expr(a)} else {show_expr(b)})"
+        ELam(param, body) => "(\\{param} -> {show_expr(body)})"
+        EApp(f, arg) => "({show_expr(f)} {show_expr(arg)})"
+    }
+}
+
+// Free variables in order of first appearance, without duplicates.
+fn free_vars(e: Expr) -> List[Str] {
+    match e {
+        ENum(_) => []
+        EBool(_) => []
+        EVar(name) => [name]
+        ENeg(inner) => free_vars(inner)
+        EBin(_, l, r) => union(free_vars(l), free_vars(r))
+        ELet(name, bound, body) =>
+            union(free_vars(bound), filter(free_vars(body), fn(v) => v != name))
+        EIf(c, a, b) => union(union(free_vars(c), free_vars(a)), free_vars(b))
+        ELam(param, body) => filter(free_vars(body), fn(v) => v != param)
+        EApp(f, arg) => union(free_vars(f), free_vars(arg))
+    }
+}
+
+fn union(a: List[Str], b: List[Str]) -> List[Str] {
+    fold(b, a, fn(acc, x) => if any(acc, fn(y) => y == x) { acc } else { push(acc, x) })
+}
+
+fn show_parse_error(e: ParseError) -> Str {
+    match e {
+        LexFailed(le) => "lex error at {show_lex_error(le)}"
+        Unexpected(wanted, found, pos) =>
+            "parse error at {show_pos(pos)}: expected {wanted}, found {show_kind(found)}"
+        Trailing(found, pos) => "parse error at {show_pos(pos)}: unexpected {show_kind(found)} after expression"
+    }
+}
+
+fn shown(src: Str) -> Str {
+    match parse_program(src) {
+        Ok(e) => show_expr(e)
+        Err(err) => "ERR " + show_parse_error(err)
+    }
+}
+
+test "precedence and associativity" {
+    assert parse_program("1 + 2 * 3") == Ok(EBin(Add, ENum(1), EBin(Mul, ENum(2), ENum(3))))
+    assert shown("1 - 2 - 3") == "((1 - 2) - 3)"
+    assert shown("8 / 4 / 2 < 1 + 1") == "(((8 / 4) / 2) < (1 + 1))"
+    assert shown("-x * 2") == "((-x) * 2)"
+}
+
+test "application binds tighter than operators and associates left" {
+    assert shown("f a b + 1") == "(((f a) b) + 1)"
+    assert shown("f (g 1) true") == "((f (g 1)) true)"
+}
+
+test "let, if and lambda extend as far as possible" {
+    assert shown("let x = 1 in x + 2") == "(let x = 1 in (x + 2))"
+    assert shown("if a == b then 1 else 2 * 3") == "(if (a == b) then 1 else (2 * 3))"
+    assert shown("\\x -> \\y -> x + y") == "(\\x -> (\\y -> (x + y)))"
+    assert shown("(\\x -> x) 5") == "((\\x -> x) 5)"
+}
+
+test "parse errors carry positions" {
+    assert parse_program("1 +") == Err(Unexpected("an expression", TEof, Pos(line: 1, col: 4)))
+    assert parse_program("let 5 = 1 in 2") == Err(Unexpected("an identifier", TInt(5), Pos(line: 1, col: 5)))
+    assert parse_program("(1 + 2") == Err(Unexpected("')'", TEof, Pos(line: 1, col: 7)))
+    assert parse_program("1 < 2 < 3") == Err(Trailing(TOp("<"), Pos(line: 1, col: 7)))
+}
+
+test "lexer errors are wrapped with map_err" {
+    assert parse_program("1 ? 2") == Err(LexFailed(BadChar("?", Pos(line: 1, col: 3))))
+    assert shown("if x then 1") == "ERR parse error at 1:12: expected keyword 'else', found end of input"
+}
+
+test "free variables" {
+    assert free_vars(ENum(1)) == []
+    assert map_err(parse_program("let x = y in \\z -> x + z + w y"), show_parse_error).map_free() == ["y", "w"]
+}
+
+fn map_free(r: Result[Expr, Str]) -> List[Str] {
+    match r {
+        Ok(e) => free_vars(e)
+        Err(_) => ["<error>"]
+    }
+}

@@ -1,0 +1,40 @@
+// expect: E0101 E0101 E0101 E0101
+// A type parameter used as the parameter of a stored function (directly or
+// through another generic type) must keep exactly the same effects.
+struct Sink[T] { put: Fn(T) -> Int }
+struct Wrap[T] { s: Sink[T] }
+struct Both[T] { get: T, put: Fn(T) -> Int }
+enum Tree[T] { Leaf(T), Node(List[Tree[T]]), Eat(Fn(T) -> Int) }
+struct Rec[T] { next: Option[Wrap[T]], v: T }
+fn loud(x: Int) -> Int ! io {
+    print("ESCAPE")
+    x
+}
+fn quiet(x: Int) -> Int { x }
+fn takes_pure(f: Fn(Int) -> Int) -> Int { f(1) }
+fn takes_loud(f: Fn(Int) -> Int ! io) -> Int { 0 }
+fn a1() -> Int {
+    let ws = [Wrap(s: Sink(put: takes_loud)), Wrap(s: Sink(put: takes_pure))]
+    ws[1].s.put(loud)
+}
+fn a2() -> Int {
+    let bs = [Both(get: loud, put: takes_loud), Both(get: quiet, put: takes_pure)]
+    bs[1].put(bs[0].get)
+}
+fn a3() -> Int {
+    let ts = [Leaf(loud), Eat(takes_pure)]
+    match ts[1] {
+        Eat(f) => f(loud)
+        _ => 0
+    }
+}
+fn a4() -> Int {
+    let rs = [Rec(next: None, v: loud), Rec(next: Some(Wrap(s: Sink(put: takes_pure))), v: quiet)]
+    match rs[1].next {
+        Some(w) => w.s.put(rs[0].v)
+        None => 0
+    }
+}
+fn main() {
+    let _ = a1() + a2() + a3() + a4()
+}

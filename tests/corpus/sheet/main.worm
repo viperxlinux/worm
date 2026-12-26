@@ -1,0 +1,151 @@
+// sheet: loads a CSV file, evaluates it and prints it as a table.
+//
+//   worm run main.worm --allow io,env,fs:DIR -- FILE.csv [--decimals=N] [CELL=VALUE ...]
+//
+// Each CELL=VALUE argument is applied as an edit, in order; for each one the
+// cells that had to be recalculated are listed, then the table is shown again.
+
+import "lib/cell.worm"
+import "lib/sheet.worm"
+import "lib/render.worm"
+
+struct Edit { key: Int, raw: Str }
+
+struct Options { path: Str, decimals: Int, edits: List[Edit] }
+
+fn main() -> Result[Unit, Str] ! io, env, fs {
+    let options = parse_args(args())?
+    let text = map_err(read_file(options.path), fn(e) => "cannot read `{options.path}`: {e}")?
+    for line in session(text, options)? {
+        print(line)
+    }
+    Ok(())
+}
+
+fn usage() -> Str { "usage: sheet FILE.csv [--decimals=N] [CELL=VALUE ...]" }
+
+fn parse_args(argv: List[Str]) -> Result[Options, Str] {
+    var options = Options(path: "", decimals: 2, edits: [])
+    for arg in argv {
+        options = apply_arg(options, arg)?
+    }
+    if options.path == "" { return Err(usage()) }
+    Ok(options)
+}
+
+// Everything the program prints for the given CSV text and options.
+fn session(csv: Str, options: Options) -> Result[List[Str], Str] {
+    var sheet = map_err(import_csv(csv), fn(e) => "`{options.path}`, line {e.line}: {e.reason}")?
+    var lines = report(sheet, options.decimals)
+    for edit in options.edits {
+        sheet = set_cell(sheet, edit.key, edit.raw)
+        lines = push(lines, edit_line(sheet, edit))
+    }
+    if len(options.edits) > 0 { lines = concat(lines, report(sheet, options.decimals)) }
+    Ok(lines)
+}
+
+private fn apply_arg(options: Options, arg: Str) -> Result[Options, Str] {
+    if starts_with(arg, "--decimals=") {
+        Ok(Options(..options, decimals: parse_decimals(replace(arg, "--decimals=", ""))?))
+    } else if starts_with(arg, "--") {
+        Err("unknown option `{arg}`\n{usage()}")
+    } else if options.path == "" {
+        Ok(Options(..options, path: arg))
+    } else {
+        Ok(Options(..options, edits: push(options.edits, parse_edit(arg)?)))
+    }
+}
+
+private fn parse_decimals(text: Str) -> Result[Int, Str] {
+    match parse_int(text) {
+        Ok(n) if n >= 0 && n <= 15 => Ok(n)
+        _ => Err("--decimals needs a number from 0 to 15, not `{text}`")
+    }
+}
+
+private fn parse_edit(arg: Str) -> Result[Edit, Str] {
+    let at = ok_or(index_of(arg, "="), "expected CELL=VALUE, not `{arg}`")?
+    let name = substr(arg, 0, at)
+    let key = ok_or(cell_from_name(name), "`{name}` in `{arg}` is not a cell of the sheet")?
+    Ok(Edit(key: key, raw: substr(arg, at + 1, len(arg))))
+}
+
+// The table, a blank line, and one note per broken formula or cycle.
+private fn report(sheet: Sheet, decimals: Int) -> List[Str] {
+    concat([render_table(sheet, whole_sheet(sheet), decimals), ""], notes(sheet))
+}
+
+private fn notes(sheet: Sheet) -> List[Str] {
+    var out: List[Str] = []
+    for key in keys(sheet.content) {
+        match note(sheet, key) {
+            Some(text) => out = push(out, text)
+            None => continue
+        }
+    }
+    if len(out) > 0 { push(out, "") } else { out }
+}
+
+private fn note(sheet: Sheet, key: Int) -> Option[Str] {
+    match (syntax_error_at(sheet, key), cycle_path(sheet, key)) {
+        (Some(e), _) => Some("{cell_name(key)}: `{raw_at(sheet, key)}` is not a formula: {e.reason} (position {e.pos})")
+        (None, path) if first(path) == Some(key) => Some("{cell_name(key)}: cycle {join(map(path, cell_name), " -> ")}")
+        (None, _) => None
+    }
+}
+
+private fn edit_line(sheet: Sheet, edit: Edit) -> Str {
+    let names = recalculated_names(sheet)
+    "{cell_name(edit.key)} = {edit.raw}  ->  recalculated {len(names)}: {join(names, ", ")}"
+}
+
+private fn run(csv: Str, argv: List[Str]) -> Result[List[Str], Str] {
+    session(csv, parse_args(concat(["demo.csv"], argv))?)
+}
+
+test "main: arguments" {
+    assert parse_args(["a.csv"]) == Ok(Options(path: "a.csv", decimals: 2, edits: []))
+    let edits = [Edit(key: cell_key(1, 1), raw: "5"), Edit(key: cell_key(2, 0), raw: "=A1=B1")]
+    assert parse_args(["--decimals=0", "a.csv", "B2=5", "$c$1==A1=B1"]) == Ok(Options(path: "a.csv", decimals: 0, edits: edits))
+}
+
+test "main: bad arguments give clean messages" {
+    assert parse_args([]) == Err(usage())
+    assert parse_args(["--decimals=2"]) == Err(usage())
+    assert parse_args(["a.csv", "B2"]) == Err("expected CELL=VALUE, not `B2`")
+    assert parse_args(["a.csv", "total=1"]) == Err("`total` in `total=1` is not a cell of the sheet")
+    assert parse_args(["a.csv", "--decimals=x"]) == Err("--decimals needs a number from 0 to 15, not `x`")
+    assert parse_args(["a.csv", "--decimals=99"]) == Err("--decimals needs a number from 0 to 15, not `99`")
+    assert parse_args(["--fast", "a.csv"]) == Err("unknown option `--fast`\n{usage()}")
+}
+
+test "main: a session prints the table" {
+    let expected = [
+        "  | A    | B    |\n--+------+------+\n1 | 1.00 | 3.00 |\n2 | 2.00 |      |",
+        ""
+    ]
+    assert run("1,=SUM(A1:A2)\n2\n", []) == Ok(expected)
+}
+
+test "main: edits list the recalculated cells and show the table again" {
+    let lines = unwrap_or(ok(run("1,=SUM(A1:A2),=B1*2\n2,=A2\n", ["--decimals=0", "A1=10", "A2=x"])), [])
+    assert slice(lines, 2, 4) == ["A1 = 10  ->  recalculated 3: A1, B1, C1", "A2 = x  ->  recalculated 4: A2, B1, B2, C1"]
+    assert lines[4] == "  | A  | B  | C  |\n--+----+----+----+\n1 | 10 | 10 | 20 |\n2 | x  | x  |    |"
+}
+
+test "main: broken formulas and cycles are explained under the table" {
+    let lines = unwrap_or(ok(run("=1+,=B1,=D1,=C1+1\n", [])), [])
+    assert slice(lines, 1, len(lines)) == [
+        "",
+        "A1: `=1+` is not a formula: formula ends where a value is expected (position 3)",
+        "B1: cycle B1 -> B1",
+        "C1: cycle C1 -> D1 -> C1",
+        "D1: cycle D1 -> C1 -> D1",
+        ""
+    ]
+}
+
+test "main: a malformed CSV file is an error with its line" {
+    assert run("a,b\n\"open\n", []) == Err("`demo.csv`, line 2: quoted field is never closed")
+}

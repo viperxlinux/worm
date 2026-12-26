@@ -1,0 +1,21 @@
+# wq sample: an AI agent fixing a bug, from the issue tracker to the pull request.
+# name             priority duration dependencies
+fetch-issues       5        3
+clone-repo         9        2
+index-code         7        6        clone-repo
+read-docs          4        4        clone-repo
+triage             6        2        fetch-issues
+
+plan-fix           8        3        triage,index-code
+write-patch        8        7        plan-fix
+write-tests        6        5        plan-fix,read-docs
+run-linters        3        2        write-patch
+run-tests          7        6        write-patch,write-tests   # the long pole
+security-scan      5        4        write-patch
+update-changelog   2        1        write-patch
+write-docs         4        6        plan-fix,read-docs
+benchmark          4        5        write-patch
+
+review             6        3        run-tests,run-linters,security-scan
+open-pr            9        1        review,update-changelog,write-docs,benchmark
+notify             1        1        open-pr

@@ -1,0 +1,21 @@
+// A small library module. Everything at top level is visible to importers.
+struct Vec2 { x: Float, y: Float }
+
+fn vec_add(a: Vec2, b: Vec2) -> Vec2 {
+    Vec2(x: a.x + b.x, y: a.y + b.y)
+}
+
+fn vec_scale(v: Vec2, k: Float) -> Vec2 {
+    Vec2(x: v.x * k, y: v.y * k)
+}
+
+fn vec_len(v: Vec2) -> Float
+    ensures result >= 0.0
+{
+    sqrt(v.x * v.x + v.y * v.y)
+}
+
+// Tests of an imported file run only when that file is tested directly.
+test "length of 3-4 is 5" {
+    assert vec_len(Vec2(x: 3.0, y: 4.0)) == 5.0
+}

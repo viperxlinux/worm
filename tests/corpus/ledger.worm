@@ -1,0 +1,258 @@
+// A double-entry ledger. Amounts are integer cents.
+
+enum Kind {
+    Asset
+    Liability
+    Equity
+    Income
+    Expense
+}
+
+struct Account {
+    name: Str,
+    kind: Kind,
+}
+
+enum Side {
+    Debit
+    Credit
+}
+
+struct Entry {
+    account: Str,
+    side: Side,
+    amount: Int,
+}
+
+struct Transaction {
+    id: Int,
+    memo: Str,
+    entries: List[Entry],
+}
+
+struct Ledger {
+    accounts: Map[Str, Account],
+    transactions: List[Transaction],
+}
+
+enum LedgerError {
+    Unbalanced(Int, Int)        // debits, credits
+    UnknownAccount(Str)
+    NonPositiveAmount(Str, Int)
+    TooFewEntries(Int)
+    DuplicateAccount(Str)
+}
+
+fn describe(e: LedgerError) -> Str {
+    match e {
+        Unbalanced(d, c) => "transaction does not balance: debits {cents(d)} != credits {cents(c)}"
+        UnknownAccount(name) => "unknown account '{name}'"
+        NonPositiveAmount(name, amount) => "entry for '{name}' has non-positive amount {amount}"
+        TooFewEntries(n) => "a transaction needs at least 2 entries, got {n}"
+        DuplicateAccount(name) => "account '{name}' already exists"
+    }
+}
+
+fn debit(account: Str, amount: Int) -> Entry { Entry(account: account, side: Debit, amount: amount) }
+fn credit(account: Str, amount: Int) -> Entry { Entry(account: account, side: Credit, amount: amount) }
+
+fn side_total(entries: List[Entry], side: Side) -> Int
+    ensures result >= 0 || any(entries, fn(e) => e.amount < 0)
+{
+    fold(entries, 0, fn(acc, e) => if e.side == side { acc + e.amount } else { acc })
+}
+
+fn is_balanced(entries: List[Entry]) -> Bool {
+    side_total(entries, Debit) == side_total(entries, Credit)
+}
+
+fn ledger_balanced(l: Ledger) -> Bool {
+    all(l.transactions, fn(t) => is_balanced(t.entries))
+}
+
+fn new_ledger() -> Ledger {
+    Ledger(accounts: Map(), transactions: [])
+}
+
+fn open_account(l: Ledger, name: Str, kind: Kind) -> Result[Ledger, LedgerError]
+    requires len(name) > 0
+{
+    if has(l.accounts, name) { return Err(DuplicateAccount(name)) }
+    var next = l
+    next.accounts[name] = Account(name: name, kind: kind)
+    Ok(next)
+}
+
+fn validate(l: Ledger, entries: List[Entry]) -> Result[Unit, LedgerError] {
+    if len(entries) < 2 { return Err(TooFewEntries(len(entries))) }
+    for e in entries {
+        if !has(l.accounts, e.account) { return Err(UnknownAccount(e.account)) }
+        if e.amount <= 0 { return Err(NonPositiveAmount(e.account, e.amount)) }
+    }
+    let d = side_total(entries, Debit)
+    let c = side_total(entries, Credit)
+    if d != c { return Err(Unbalanced(d, c)) }
+    Ok(unit())
+}
+
+fn unit() {}
+
+// The only way to append to the ledger; it refuses anything that does not balance.
+fn post_checked(l: Ledger, memo: Str, entries: List[Entry]) -> Ledger
+    requires ledger_balanced(l)
+    requires is_balanced(entries)
+    requires all(entries, fn(e) => e.amount > 0)
+    ensures ledger_balanced(result)
+    ensures len(result.transactions) == len(l.transactions) + 1
+{
+    let t = Transaction(id: len(l.transactions) + 1, memo: memo, entries: entries)
+    var next = l
+    next.transactions = push(l.transactions, t)
+    next
+}
+
+fn post(l: Ledger, memo: Str, entries: List[Entry]) -> Result[Ledger, LedgerError] {
+    validate(l, entries)?
+    Ok(post_checked(l, memo, entries))
+}
+
+// Raw balance: debits minus credits, per account (every account appears).
+fn raw_balances(l: Ledger) -> Map[Str, Int]
+    ensures fold(values(result), 0, fn(acc, v) => acc + v) == 0
+{
+    var out: Map[Str, Int] = Map()
+    for name in keys(l.accounts) {
+        out[name] = 0
+    }
+    for t in l.transactions {
+        for e in t.entries {
+            let delta = match e.side {
+                Debit => e.amount
+                Credit => 0 - e.amount
+            }
+            out[e.account] = unwrap_or(get(out, e.account), 0) + delta
+        }
+    }
+    out
+}
+
+// Natural balance: positive in the account's normal direction.
+fn balances(l: Ledger) -> Map[Str, Int] {
+    let raw = raw_balances(l)
+    var out: Map[Str, Int] = Map()
+    for name in keys(raw) {
+        let sign = match l.accounts[name].kind {
+            Asset => 1
+            Expense => 1
+            Liability => -1
+            Equity => -1
+            Income => -1
+        }
+        out[name] = raw[name] * sign
+    }
+    out
+}
+
+fn cents(amount: Int) -> Str {
+    let sign = if amount < 0 { "-" } else { "" }
+    let a = abs(amount)
+    let frac = a % 100
+    let pad = if frac < 10 { "0" } else { "" }
+    "{sign}{a / 100}.{pad}{frac}"
+}
+
+fn kind_name(k: Kind) -> Str {
+    match k {
+        Asset => "asset"
+        Liability => "liability"
+        Equity => "equity"
+        Income => "income"
+        Expense => "expense"
+    }
+}
+
+fn sample_ledger() -> Result[Ledger, LedgerError] {
+    var l = new_ledger()
+    l = open_account(l, "cash", Asset)?
+    l = open_account(l, "equipment", Asset)?
+    l = open_account(l, "loan", Liability)?
+    l = open_account(l, "capital", Equity)?
+    l = open_account(l, "sales", Income)?
+    l = open_account(l, "rent", Expense)?
+    l = post(l, "owner investment", [debit("cash", 500000), credit("capital", 500000)])?
+    l = post(l, "bank loan", [debit("cash", 200000), credit("loan", 200000)])?
+    l = post(l, "buy laptop", [debit("equipment", 149999), credit("cash", 149999)])?
+    l = post(l, "sale + part loan repayment", [
+        debit("cash", 30050),
+        debit("loan", 10000),
+        credit("sales", 40050),
+    ])?
+    l = post(l, "rent", [debit("rent", 80000), credit("cash", 80000)])?
+    Ok(l)
+}
+
+fn main() -> Result[Unit, Str] ! io {
+    let l = match sample_ledger() {
+        Ok(l) => l
+        Err(e) => { return Err(describe(e)) }
+    }
+    print("{len(l.transactions)} transactions posted")
+    let b = balances(l)
+    for name in keys(b) {
+        print("  {name} ({kind_name(l.accounts[name].kind)}): {cents(b[name])}")
+    }
+    match post(l, "typo", [debit("cash", 1000), credit("sales", 100)]) {
+        Ok(_) => print("unexpectedly accepted")
+        Err(e) => print("rejected: {describe(e)}")
+    }
+    match post(l, "ghost", [debit("cash", 1000), credit("petty", 1000)]) {
+        Ok(_) => print("unexpectedly accepted")
+        Err(e) => print("rejected: {describe(e)}")
+    }
+    Ok(unit())
+}
+
+fn must(r: Result[Ledger, LedgerError]) -> Ledger {
+    match r {
+        Ok(l) => l
+        Err(e) => panic(describe(e))
+    }
+}
+
+test "balanced transaction is posted" {
+    let l = must(sample_ledger())
+    assert len(l.transactions) == 5
+    assert ledger_balanced(l)
+    assert l.transactions[3].id == 4
+}
+
+test "balances per account" {
+    let b = balances(must(sample_ledger()))
+    assert b["cash"] == 500000 + 200000 - 149999 + 30050 - 80000
+    assert b["equipment"] == 149999
+    assert b["loan"] == 190000
+    assert b["capital"] == 500000
+    assert b["sales"] == 40050
+    assert b["rent"] == 80000
+}
+
+test "raw balances sum to zero" {
+    let raw = raw_balances(must(sample_ledger()))
+    assert fold(values(raw), 0, fn(acc, v) => acc + v) == 0
+}
+
+test "invalid transactions are typed errors" {
+    let l = must(sample_ledger())
+    assert post(l, "x", [debit("cash", 5), credit("sales", 4)]) == Err(Unbalanced(5, 4))
+    assert post(l, "x", [debit("cash", 5), credit("nope", 5)]) == Err(UnknownAccount("nope"))
+    assert post(l, "x", [debit("cash", 0), credit("sales", 0)]) == Err(NonPositiveAmount("cash", 0))
+    assert post(l, "x", [debit("cash", 5)]) == Err(TooFewEntries(1))
+    assert open_account(l, "cash", Asset) == Err(DuplicateAccount("cash"))
+}
+
+test "cents formatting" {
+    assert cents(149999) == "1499.99"
+    assert cents(5) == "0.05"
+    assert cents(-1250) == "-12.50"
+    assert cents(0) == "0.00"
+}

@@ -1,0 +1,2 @@
+// expect: E0001
+fn chars_bad() -> Str { 'a' }

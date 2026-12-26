@@ -1,0 +1,56 @@
+// expect: E0301 E0301 E0207 E0104 E0504 E0502 E0103 E0201 E0202 E0101 E0204 E0104
+struct Box[T] { value: T }
+
+// Fine: map takes on the effects of its callback, and `shout` declares io.
+fn shout(xs: List[Str]) ! io {
+    let _ = map(xs, fn(x) => print(x))
+}
+
+// E0301: the same call in a pure function.
+fn whisper(xs: List[Str]) {
+    let _ = map(xs, fn(x) => print(x))
+}
+
+// E0301: a pure function may not call an effectful function value.
+fn run(f: Fn(Int) -> Unit ! io) {
+    f(1)
+}
+
+fn ok_run(f: Fn(Int) -> Unit ! io) ! io {
+    f(1)
+}
+
+fn counter() -> Int {
+    var n = 0
+    let bump = fn(x: Int) => {
+        n = n + x
+        n
+    }
+    bump(1)
+}
+
+fn generic[T](a: T, b: T) -> Bool {
+    a < b
+}
+
+fn early(xs: List[Int]) -> Result[List[Int], Str] {
+    Ok(map(xs, fn(x) => {
+        if x < 0 { return 0 }
+        let y = parse_int("1")?
+        x + y
+    }))
+}
+
+fn untyped() -> Int {
+    let f = fn(x) => 1
+    f(2)
+}
+
+fn values() -> Int {
+    let g = generic
+    let m: Map[Box[Int], Int] = Map()
+    let b: Box[Int] = Box(value: "s")
+    let h = fn(a: Int, b: Int) => a + b
+    let _ = h(1)
+    if h == h { 1 } else { 2 }
+}

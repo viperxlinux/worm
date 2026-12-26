@@ -1,0 +1,41 @@
+   | A              | B          | C          | D       | E       |
+---+----------------+------------+------------+---------+---------+
+ 1 | Item           | Qty        | Unit price | Total   | Share % |
+ 2 | Tea            |       12.0 |        2.5 |    30.0 |    20.1 |
+ 3 | Coffee         |        8.0 |        4.8 |    38.0 |    25.5 |
+ 4 | Cake, large    |        2.0 |       18.0 |    36.0 |    24.1 |
+ 5 | Napkins        |      100.0 |        0.0 |     2.0 |     1.3 |
+ 6 | Mugs "classic" |        6.0 |        7.2 |    43.2 |    29.0 |
+ 7 |                |            |            |         |         |
+ 8 | Sum            |      128.0 |            |   149.2 |   100.0 |
+ 9 | Average        |       25.6 |        6.5 |    29.8 |     0.0 |
+10 | Largest        |      100.0 |       18.0 |    43.2 | ok      |
+11 | Smallest       |        2.0 |        0.0 |     2.0 | TRUE    |
+12 | Misc           | TEA+COFFEE |       11.0 |     2.2 |    20.0 |
+13 | Errors         | #DIV/0!    | #NAME?     | #VALUE! | #REF!   |
+14 | Cycle          | #CYCLE!    | #CYCLE!    | #CYCLE! | #ERROR! |
+
+B14: cycle B14 -> C14 -> D14 -> B14
+C14: cycle C14 -> D14 -> B14 -> C14
+D14: cycle D14 -> B14 -> C14 -> D14
+E14: `=(1+2` is not a formula: expected `)` (position 5)
+
+B2 = 20  ->  recalculated 20: B2, D2, B8, B9, B10, B11, D8, D9, D10, D11, E2, E3, E4, E5, E6, E10, E11, E8, E12, E9
+D14 = 7  ->  recalculated 3: D14, C14, B14
+E14 = =SUM(B14:D14)  ->  recalculated 1: E14
+   | A              | B          | C          | D       | E           |
+---+----------------+------------+------------+---------+-------------+
+ 1 | Item           | Qty        | Unit price | Total   | Share %     |
+ 2 | Tea            |       20.0 |        2.5 |    50.0 |        29.6 |
+ 3 | Coffee         |        8.0 |        4.8 |    38.0 |        22.5 |
+ 4 | Cake, large    |        2.0 |       18.0 |    36.0 |        21.3 |
+ 5 | Napkins        |      100.0 |        0.0 |     2.0 |         1.2 |
+ 6 | Mugs "classic" |        6.0 |        7.2 |    43.2 |        25.5 |
+ 7 |                |            |            |         |             |
+ 8 | Sum            |      136.0 |            |   169.2 |       100.1 |
+ 9 | Average        |       27.2 |        6.5 |    33.8 |        -0.1 |
+10 | Largest        |      100.0 |       18.0 |    50.0 | over budget |
+11 | Smallest       |        2.0 |        0.0 |     2.0 | TRUE        |
+12 | Misc           | TEA+COFFEE |       11.0 |     2.2 |        20.0 |
+13 | Errors         | #DIV/0!    | #NAME?     | #VALUE! | #REF!       |
+14 | Cycle          |       15.0 |       14.0 |     7.0 |        36.0 |

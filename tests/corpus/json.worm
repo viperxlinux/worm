@@ -1,0 +1,142 @@
+// A JSON-like value, a pretty-printer and a depth function.
+
+struct Member {
+    key: Str,
+    value: Json,
+}
+
+enum Json {
+    JNull
+    JBool(Bool)
+    JNum(Float)
+    JStr(Str)
+    JArr(List[Json])
+    JObj(List[Member])      // a list keeps insertion order
+}
+
+fn obj(pairs: List[Member]) -> Json { JObj(pairs) }
+fn kv(key: Str, value: Json) -> Member { Member(key: key, value: value) }
+
+fn escape(s: Str) -> Str {
+    var out = ""
+    for c in chars(s) {
+        out += match c {
+            "\"" => "\\\""
+            "\\" => "\\\\"
+            "\n" => "\\n"
+            "\t" => "\\t"
+            "\r" => "\\r"
+            other => other
+        }
+    }
+    out
+}
+
+fn quote(s: Str) -> Str {
+    "\"" + escape(s) + "\""
+}
+
+fn number(n: Float) -> Str {
+    if n == floor(n) && abs_f(n) < 1000000000000000.0 {
+        str(to_int(n))
+    } else {
+        str(n)
+    }
+}
+
+fn abs_f(x: Float) -> Float {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn indent(level: Int) -> Str
+    requires level >= 0
+{
+    var out = ""
+    for _ in range(0, level) {
+        out += "  "
+    }
+    out
+}
+
+fn pretty_at(j: Json, level: Int) -> Str {
+    match j {
+        JNull => "null"
+        JBool(b) => if b { "true" } else { "false" }
+        JNum(n) => number(n)
+        JStr(s) => quote(s)
+        JArr(items) => {
+            if len(items) == 0 { return "[]" }
+            let inner = map(items, fn(item) => indent(level + 1) + pretty_at(item, level + 1))
+            "[\n" + join(inner, ",\n") + "\n" + indent(level) + "]"
+        }
+        JObj(members) => {
+            if len(members) == 0 { return "\{\}" }
+            let inner = map(members, fn(m) => indent(level + 1) + quote(m.key) + ": " + pretty_at(m.value, level + 1))
+            "\{\n" + join(inner, ",\n") + "\n" + indent(level) + "\}"
+        }
+    }
+}
+
+fn pretty(j: Json) -> Str {
+    pretty_at(j, 0)
+}
+
+// Scalars have depth 0; each array or object adds one level.
+fn depth(j: Json) -> Int
+    ensures result >= 0
+{
+    match j {
+        JArr(items) => 1 + fold(items, 0, fn(acc, item) => max(acc, depth(item)))
+        JObj(members) => 1 + fold(members, 0, fn(acc, m) => max(acc, depth(m.value)))
+        _ => 0
+    }
+}
+
+fn sample() -> Json {
+    obj([
+        kv("name", JStr("Worm \"v0.2\"")),
+        kv("stable", JBool(false)),
+        kv("version", JNum(0.2)),
+        kv("stars", JNum(1200.0)),
+        kv("license", JNull),
+        kv("tags", JArr([JStr("ai"), JStr("lang")])),
+        kv("empty", JArr([])),
+        kv("author", obj([
+            kv("name", JStr("anon")),
+            kv("langs", JArr([obj([kv("id", JNum(1.0))]), obj([])])),
+        ])),
+    ])
+}
+
+fn main() ! io {
+    let doc = sample()
+    print(pretty(doc))
+    print("depth: {depth(doc)}")
+}
+
+test "scalars" {
+    assert pretty(JNull) == "null"
+    assert pretty(JBool(true)) == "true"
+    assert pretty(JNum(3.0)) == "3"
+    assert pretty(JNum(-2.5)) == "-2.5"
+    assert pretty(JStr("a\"b\n")) == "\"a\\\"b\\n\""
+}
+
+test "empty containers stay on one line" {
+    assert pretty(JArr([])) == "[]"
+    assert pretty(obj([])) == "\{\}"
+}
+
+test "nested indentation" {
+    let j = obj([kv("a", JArr([JNum(1.0), JNum(2.0)])), kv("b", JNull)])
+    let expected = "\{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": null\n\}"
+    assert pretty(j) == expected
+}
+
+test "depth" {
+    assert depth(JNull) == 0
+    assert depth(JStr("x")) == 0
+    assert depth(JArr([])) == 1
+    assert depth(JArr([JArr([JArr([])]), JNum(1.0)])) == 3
+    assert depth(sample()) == 4
+}

@@ -1,0 +1,89 @@
+// Errors as values, `?` propagation, contracts and value semantics.
+struct Account { owner: Str, balance: Int }
+
+enum TxError {
+    Insufficient(Int)
+    InvalidAmount
+    ParseFailed(Str)
+}
+
+fn deposit(acc: Account, amount: Int) -> Account
+    requires amount > 0
+    ensures result.balance == acc.balance + amount
+{
+    Account(owner: acc.owner, balance: acc.balance + amount)
+}
+
+fn withdraw(acc: Account, amount: Int) -> Result[Account, TxError]
+    ensures acc.balance >= 0
+{
+    if amount <= 0 { return Err(InvalidAmount) }
+    if amount > acc.balance { return Err(Insufficient(amount - acc.balance)) }
+    var next = acc
+    next.balance -= amount
+    Ok(next)
+}
+
+fn parse_amount(text: Str) -> Result[Int, TxError] {
+    match parse_int(text) {
+        Ok(n) => Ok(n)
+        Err(msg) => Err(ParseFailed(msg))
+    }
+}
+
+// `?` returns early with the error; the happy path reads top to bottom.
+fn apply(acc: Account, command: Str) -> Result[Account, TxError] {
+    let parts = split(trim(command), " ")
+    if len(parts) != 2 { return Err(ParseFailed("expected `<verb> <amount>`")) }
+    let amount = parse_amount(parts[1])?
+    match parts[0] {
+        "deposit" => if amount > 0 { Ok(deposit(acc, amount)) } else { Err(InvalidAmount) }
+        "withdraw" => withdraw(acc, amount)
+        other => Err(ParseFailed("unknown verb {other}"))
+    }
+}
+
+fn describe(e: TxError) -> Str {
+    match e {
+        Insufficient(missing) => "insufficient funds, short by {missing}"
+        InvalidAmount => "amount must be positive"
+        ParseFailed(why) => "bad command: {why}"
+    }
+}
+
+fn main() ! io {
+    var acc = Account(owner: "Ana", balance: 100)
+    for command in ["deposit 50", "withdraw 30", "withdraw 500", "steal 1", "deposit x"] {
+        match apply(acc, command) {
+            Ok(next) => {
+                acc = next
+                print("{command} -> balance {acc.balance}")
+            }
+            Err(e) => print("{command} -> refused: {describe(e)}")
+        }
+    }
+}
+
+test "deposit adds" {
+    let a = deposit(Account(owner: "a", balance: 1), 2)
+    assert a.balance == 3
+}
+
+test "withdraw refuses overdraft" {
+    let r = withdraw(Account(owner: "a", balance: 10), 25)
+    assert r == Err(Insufficient(15))
+}
+
+test "values are copied, never aliased" {
+    let a = Account(owner: "a", balance: 10)
+    var b = a
+    b.balance = 99
+    assert a.balance == 10
+    assert b.balance == 99
+}
+
+test "apply parses and runs commands" {
+    let a = Account(owner: "a", balance: 10)
+    assert apply(a, "deposit 5") == Ok(Account(owner: "a", balance: 15))
+    assert apply(a, "withdraw 0") == Err(InvalidAmount)
+}

@@ -1,0 +1,29 @@
+wq report: sample/jobs.wq
+jobs: 17   workers: 3   total work: 61
+makespan: 29   critical path: 29
+
+timeline
+  key    t0    t1  worker  job
+  b        0     2  w0      clone-repo
+  a        0     3  w1      fetch-issues
+  c        2     8  w0      index-code
+  d        2     6  w2      read-docs
+  e        3     5  w1      triage
+  f        8    11  w0      plan-fix
+  g       11    18  w0      write-patch
+  h       11    16  w1      write-tests
+  m       11    17  w2      write-docs
+  j       18    24  w0      run-tests
+  k       18    22  w1      security-scan
+  n       18    23  w2      benchmark
+  i       22    24  w1      run-linters
+  l       23    24  w2      update-changelog
+  o       24    27  w0      review
+  p       27    28  w0      open-pr
+  q       28    29  w0      notify
+
+workers (1 time unit(s) per column)
+  id    busy   util
+  w0      29 100.0%  |bbccccccfffgggggggjjjjjjooopq|
+  w1      16  55.2%  |aaaee......hhhhh..kkkkii.....|
+  w2      16  55.2%  |..dddd.....mmmmmm.nnnnnl.....|

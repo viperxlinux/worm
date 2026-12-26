@@ -1,0 +1,164 @@
+// Formula lexer: text -> tokens, each with its 0-based character position.
+
+enum Tok {
+    TNum(Float)
+    TText(Str)
+    TName(Str)
+    TOp(Str)
+    TOpen
+    TClose
+    TComma
+    TColon
+    TEnd
+}
+
+struct Token { tok: Tok, pos: Int }
+
+// Where a formula is wrong (0-based character position) and why.
+struct ParseError { pos: Int, reason: Str }
+
+// The tokens of `src`, always ending with a `TEnd` token.
+fn tokenize(src: Str) -> Result[List[Token], ParseError] {
+    let cs = chars(src)
+    var toks: List[Token] = []
+    var i = 0
+    while i < len(cs) {
+        if is_space(cs[i]) {
+            i += 1
+            continue
+        }
+        let (tok, next) = lex_one(cs, i)?
+        toks = push(toks, Token(tok: tok, pos: i))
+        i = next
+    }
+    Ok(push(toks, Token(tok: TEnd, pos: len(cs))))
+}
+
+// How a token reads in an error message.
+fn describe_tok(tok: Tok) -> Str {
+    match tok {
+        TNum(n) => "number {n}"
+        TText(s) => "text \"{s}\""
+        TName(s) => "name `{s}`"
+        TOp(s) => "`{s}`"
+        TOpen => "`(`"
+        TClose => "`)`"
+        TComma => "`,`"
+        TColon => "`:`"
+        TEnd => "end of formula"
+    }
+}
+
+// The token starting at `i` and the position just after it.
+private fn lex_one(cs: List[Str], i: Int) -> Result[(Tok, Int), ParseError]
+    requires i >= 0 && i < len(cs)
+{
+    let c = cs[i]
+    if is_ascii_digit(c) || c == "." { return lex_number(cs, i) }
+    if is_name_start(c) { return Ok(lex_name(cs, i)) }
+    if c == "\"" { return lex_text(cs, i) }
+    let two = if i + 1 < len(cs) { c + cs[i + 1] } else { c }
+    if two == "<=" || two == ">=" || two == "<>" { return Ok((TOp(two), i + 2)) }
+    match c {
+        "(" => Ok((TOpen, i + 1))
+        ")" => Ok((TClose, i + 1))
+        "," => Ok((TComma, i + 1))
+        ":" => Ok((TColon, i + 1))
+        "+" => Ok((TOp(c), i + 1))
+        "-" => Ok((TOp(c), i + 1))
+        "*" => Ok((TOp(c), i + 1))
+        "/" => Ok((TOp(c), i + 1))
+        "=" => Ok((TOp(c), i + 1))
+        "<" => Ok((TOp(c), i + 1))
+        ">" => Ok((TOp(c), i + 1))
+        _ => Err(ParseError(pos: i, reason: "unexpected character `{c}`"))
+    }
+}
+
+private fn is_ascii_digit(c: Str) -> Bool { c >= "0" && c <= "9" && len(c) == 1 }
+
+private fn is_name_start(c: Str) -> Bool { is_alpha(c) || c == "$" || c == "_" }
+
+private fn is_name_part(c: Str) -> Bool { is_name_start(c) || is_ascii_digit(c) }
+
+// First position at or after `i` whose character does not satisfy `keep`.
+private fn skip_while(cs: List[Str], i: Int, keep: Fn(Str) -> Bool) -> Int
+    ensures result >= i && result <= max(i, len(cs))
+{
+    var j = i
+    while j < len(cs) && keep(cs[j]) {
+        j += 1
+    }
+    j
+}
+
+private fn lex_number(cs: List[Str], i: Int) -> Result[(Tok, Int), ParseError] {
+    var end = skip_while(cs, i, is_ascii_digit)
+    if end < len(cs) && cs[end] == "." {
+        end = skip_while(cs, end + 1, is_ascii_digit)
+    }
+    let text = join(slice(cs, i, end), "")
+    match parse_float(text) {
+        Ok(n) => Ok((TNum(n), end))
+        Err(_) => Err(ParseError(pos: i, reason: "malformed number `{text}`"))
+    }
+}
+
+private fn lex_name(cs: List[Str], i: Int) -> (Tok, Int) {
+    let end = skip_while(cs, i, is_name_part)
+    (TName(join(slice(cs, i, end), "")), end)
+}
+
+// A text literal in double quotes; a doubled quote stands for one quote.
+private fn lex_text(cs: List[Str], i: Int) -> Result[(Tok, Int), ParseError] {
+    var parts: List[Str] = []
+    var j = i + 1
+    while j < len(cs) {
+        if cs[j] != "\"" {
+            parts = push(parts, cs[j])
+            j += 1
+        } else if j + 1 < len(cs) && cs[j + 1] == "\"" {
+            parts = push(parts, "\"")
+            j += 2
+        } else {
+            return Ok((TText(join(parts, "")), j + 1))
+        }
+    }
+    Err(ParseError(pos: i, reason: "text literal is never closed"))
+}
+
+private fn kinds(src: Str) -> List[Tok] {
+    match tokenize(src) {
+        Ok(toks) => map(toks, fn(t) => t.tok)
+        Err(_) => []
+    }
+}
+
+test "lexer: numbers, names and operators" {
+    assert kinds("1 + 2.5") == [TNum(1.0), TOp("+"), TNum(2.5), TEnd]
+    assert kinds(".5*A1") == [TNum(0.5), TOp("*"), TName("A1"), TEnd]
+    assert kinds("SUM($A$1:B2)") == [TName("SUM"), TOpen, TName("$A$1"), TColon, TName("B2"), TClose, TEnd]
+    assert kinds("") == [TEnd]
+}
+
+test "lexer: two-character comparison operators" {
+    assert kinds("a<=b") == [TName("a"), TOp("<="), TName("b"), TEnd]
+    assert kinds("1<>2>=3<4") == [TNum(1.0), TOp("<>"), TNum(2.0), TOp(">="), TNum(3.0), TOp("<"), TNum(4.0), TEnd]
+}
+
+test "lexer: text literals with doubled quotes" {
+    assert kinds("\"a, b\"") == [TText("a, b"), TEnd]
+    assert kinds("\"say \"\"hi\"\"\"") == [TText("say \"hi\""), TEnd]
+}
+
+test "lexer: positions" {
+    let toks = unwrap_or(ok(tokenize("=A1 +  22")), [])
+    assert map(toks, fn(t) => t.pos) == [0, 1, 4, 7, 9]
+}
+
+test "lexer: errors carry position and reason" {
+    assert tokenize("1 + #") == Err(ParseError(pos: 4, reason: "unexpected character `#`"))
+    assert tokenize("A1 & \"x") == Err(ParseError(pos: 3, reason: "unexpected character `&`"))
+    assert tokenize("1+\"abc") == Err(ParseError(pos: 2, reason: "text literal is never closed"))
+    assert tokenize("1 + .") == Err(ParseError(pos: 4, reason: "malformed number `.`"))
+}
