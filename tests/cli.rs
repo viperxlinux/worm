@@ -298,6 +298,34 @@ fn private_functions_stay_in_their_file() {
 }
 
 #[test]
+fn constants_are_shared_or_private_across_files() {
+    let dir = std::env::temp_dir().join(format!("worm-const-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.worm"),
+        "const limit: Int = 10\nprivate const step: Int = 2\nfn lib_steps() -> Int { limit / step }\n",
+    )
+    .unwrap();
+    let main = dir.join("main.worm");
+    std::fs::write(
+        &main,
+        "import \"lib.worm\"\nprivate const step: Int = 5\nfn main() ! io {\n    print(\"{limit} {step} {lib_steps()} {limit / step}\")\n}\n",
+    )
+    .unwrap();
+    let (code, out, err) = worm(&["run", main.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "10 5 5 2\n");
+    let (_, out, _) = worm(&["outline", dir.join("lib.worm").to_str().unwrap()]);
+    assert!(out.contains("const limit: Int    // line 1") && out.contains("private const step: Int    // line 2"), "{out}");
+    // `name()` on a constant is repaired by `worm fix`.
+    let called = dir.join("called.worm");
+    std::fs::write(&called, "const limit: Int = 10\nfn main() ! io {\n    print(limit())\n}\n").unwrap();
+    let (_, _, _) = worm(&["fix", called.to_str().unwrap()]);
+    assert_eq!(std::fs::read_to_string(&called).unwrap(), "const limit: Int = 10\nfn main() ! io {\n    print(limit)\n}\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn private_types_stay_in_their_file() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/private");
     let main = dir.join("main.worm");

@@ -321,6 +321,16 @@ fn outline(l: &Loaded) -> String {
                 continue;
             }
             match item {
+                ast::Item::Fn(d) if d.is_const => {
+                    let start = src[..d.name_span.start].rfind("const").unwrap_or(d.name_span.start);
+                    let start = if src[..start].trim_end().ends_with("private") {
+                        src[..start].rfind("private").unwrap_or(start)
+                    } else {
+                        start
+                    };
+                    let line = src[f.start..start].matches('\n').count() + 1;
+                    out += &format!("{}{}    // line {line}\n\n", doc_above(src, start), &src[start..d.sig_end.max(start)]);
+                }
                 ast::Item::Fn(d) => {
                     let start = src[..d.name_span.start].rfind("fn").unwrap_or(d.name_span.start);
                     let start = if src[..start].trim_end().ends_with("private") {

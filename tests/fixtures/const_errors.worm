@@ -1,0 +1,28 @@
+// expect: E0101 E0509 E0509 E0304 E0101 E0206 E0207 E0204 E0204 E0206 E0206
+const c: Int = "x"
+const d: Int = e + 1
+const e: Int = f()
+const g: Str = read_line()
+const h: Int = 5
+const k: Fn(Int) -> Int = fn(x) => x + 1
+const h: Int = 6
+private const mine: Int = 1
+
+fn f() -> Int { d }
+
+fn main() ! io {
+    h = 6
+    print("{h()}")
+    print("{k(1)} {c} {d} {e} {g}")
+}
+
+fn other() -> Int {
+    let mine = 2
+    mine
+}
+
+fn kind(n: Int, pair: (Int, Int)) -> Str {
+    match pair {
+        (h, _) => "first is bound, not compared"
+    }
+}

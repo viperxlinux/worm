@@ -72,7 +72,7 @@ cargo build --release               # no external dependencies
 | `worm outline f.worm` | only types, signatures, effects and contracts — a map of the code for an agent's context |
 | `worm spec` | prints the language reference |
 
-## What the language has now (v0.10)
+## What the language has now (v0.11)
 
 - types: `Int`, `Float`, `Bool`, `Str`, `List[T]`, `Map[K, V]`, `Option[T]`,
   `Result[T, E]`, tuples, structs and enums (generic too), functions as values;
@@ -96,8 +96,11 @@ cargo build --release               # no external dependencies
   moves also track fields (`Box(..b, items: push(b.items, x))`), and
   `worm run --copies` shows the lines where something shared was copied anyway;
 - raw backtick strings for JSON and prompts: `` `{"tool": "add"}` ``;
+- file-level constants (`const max_cols: Int = 702`): typed, pure, computed
+  once, and checked for self-dependence;
 - multi-file programs (`import "lib/vec2.worm"`), with `private fn`,
-  `private struct` and `private enum` visible only in their own file;
+  `private const`, `private struct` and `private enum` visible only in their
+  own file;
 - tests in the language (`test "..." { assert ... }`), with both values shown
   on failure;
 - **safe execution of code written by someone else**: `--allow fs:DIR` limits
@@ -173,8 +176,8 @@ tests/          end-to-end tests, files with expected errors, programs written b
 
 ## What comes next
 
-- named modules (today there is only `private` on functions, structs and
-  enums; whatever is public stays global);
+- named modules (today there is only `private` on functions, constants,
+  structs and enums; whatever is public stays global);
 - the `net`, `time` and `rand` effects, and primitives for calls to AI models,
   typed and controlled through effects;
 - a compiled backend (bytecode or native code) for speed;

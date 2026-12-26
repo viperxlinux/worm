@@ -1,0 +1,69 @@
+// expect-test:
+struct Point { x: Int, y: Int }
+
+const limit: Int = 702
+const origin: Point = Point(x: 0, y: 0)
+const names: List[Str] = ["a", "b", "c"]
+const width: Int = limit * 2 + len(names)
+const rule: Str = repeat("-", 5)
+const twice: Fn(Int) -> Int = fn(x) => x * 2
+const later: Int = square(7)
+private const hidden: Int = later + 1
+const table: Map[Str, Int] = insert(insert(Map(), "a", 1), "b", 2)
+
+fn square(n: Int) -> Int { n * n }
+
+fn grow(xs: List[Str]) -> List[Str] { push(xs, "z") }
+
+fn bump(p: Point) -> Point { Point(..p, x: p.x + 1) }
+
+test "a constant is read by its name" {
+    assert limit == 702
+    assert width == 1407
+    assert rule == "-----"
+    assert origin == Point(x: 0, y: 0)
+    assert origin.y == 0
+    assert names[1] == "b"
+    assert table["b"] == 2
+}
+
+test "a constant may use functions and constants declared after it" {
+    assert later == 49
+    assert hidden == 50
+}
+
+test "a constant never changes, whatever is done with its value" {
+    assert grow(names) == ["a", "b", "c", "z"]
+    assert names == ["a", "b", "c"]
+    var mine = names
+    mine[0] = "q"
+    mine = push(mine, "w")
+    assert names == ["a", "b", "c"]
+    assert bump(origin).x == 1
+    assert origin.x == 0
+    var t = table
+    t = insert(t, "c", 3)
+    assert len(table) == 2
+    assert len(t) == 3
+}
+
+test "a constant can hold a function" {
+    assert (twice)(4) == 8
+    assert map([1, 2], twice) == [2, 4]
+}
+
+test "a local variable may reuse the name of a public constant" {
+    let limit = 3
+    assert limit == 3
+    assert width == 1407
+}
+
+test "constants inside lambdas and loops" {
+    let f = fn(x: Int) => x + limit
+    assert f(1) == 703
+    var total = 0
+    for n in names {
+        total += len(n) + limit
+    }
+    assert total == 2109
+}

@@ -52,6 +52,9 @@ pub struct FnDecl {
     /// The signature parsed but the rest did not: the body is a placeholder,
     /// kept so that calls to this function can still be type-checked.
     pub broken: bool,
+    /// `const name: T = value`: a function without parameters whose name
+    /// alone stands for its value.
+    pub is_const: bool,
 }
 
 #[derive(Debug, Clone)]

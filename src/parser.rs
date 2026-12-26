@@ -142,6 +142,7 @@ pub fn parse(src: &str, base: usize) -> (Program, Vec<Diag>, bool) {
         .windows(3)
         .filter_map(|w| match (&w[0].tok, &w[1].tok, &w[2].tok) {
             (Tok::Ident(kw), Tok::Fn, Tok::Ident(name)) if kw == "private" => Some(name.clone()),
+            (Tok::Ident(kw), Tok::Ident(c), Tok::Ident(name)) if kw == "private" && c == "const" => Some(name.clone()),
             _ => None,
         })
         .collect();
@@ -314,7 +315,8 @@ impl Parser {
             Tok::Fn => matches!(next, Some(Tok::Ident(_))),
             Tok::Struct | Tok::Enum => matches!(next, Some(Tok::TypeIdent(_))),
             Tok::Test | Tok::Import => matches!(next, Some(Tok::Str(_))),
-            Tok::Ident(w) => w == "private" && matches!(next, Some(Tok::Fn | Tok::Struct | Tok::Enum)),
+            Tok::Ident(w) if w == "const" => matches!(next, Some(Tok::Ident(_) | Tok::TypeIdent(_))),
+            Tok::Ident(w) => w == "private" && (matches!(next, Some(Tok::Fn | Tok::Struct | Tok::Enum)) || matches!(next, Some(Tok::Ident(c)) if c == "const")),
             _ => false,
         }
     }
@@ -349,7 +351,7 @@ impl Parser {
     /// functions: every use of that name means the function.
     fn not_private(&self, name: &str, span: Span) -> PResult<()> {
         if self.private.iter().any(|p| p == name) {
-            return Err(Diag::new("E0206", span, format!("`{name}` is a private function of this file; a variable cannot reuse its name"))
+            return Err(Diag::new("E0206", span, format!("`{name}` is a private function or constant of this file; a variable cannot reuse its name"))
                 .help("rename the variable"));
         }
         Ok(())
@@ -370,12 +372,19 @@ impl Parser {
                     self.bump();
                     return self.parse_enum().map(Item::Enum);
                 }
+                Tok::Ident(c) if c == "const" => {
+                    self.bump();
+                    return self.parse_const().map(Item::Fn);
+                }
                 _ => {}
             }
             self.bump();
             return Err(self
-                .err_expected("`fn`, `struct` or `enum` after `private`")
-                .help("functions, structs and enums can be private to their file; tests and imports cannot"));
+                .err_expected("`fn`, `const`, `struct` or `enum` after `private`")
+                .help("functions, constants, structs and enums can be private to their file; tests and imports cannot"));
+        }
+        if matches!(self.peek(), Tok::Ident(w) if w == "const") && matches!(self.peek2(), Tok::Ident(_) | Tok::TypeIdent(_)) {
+            return self.parse_const().map(Item::Fn);
         }
         match self.peek() {
             Tok::Fn => self.parse_fn().map(Item::Fn),
@@ -396,8 +405,8 @@ impl Parser {
                 }
             }
             _ => Err(self
-                .err_expected("`fn`, `struct`, `enum`, `test` or `import` at top level")
-                .help("statements must live inside a function, e.g. `fn main() ! io { ... }`")),
+                .err_expected("`fn`, `const`, `struct`, `enum`, `test` or `import` at top level")
+                .help("statements must live inside a function, e.g. `fn main() ! io { ... }`; a value shared by the whole file is a constant: `const limit: Int = 100`")),
         }
     }
 
@@ -561,7 +570,38 @@ impl Parser {
                 (vec![], vec![], Block { stmts: vec![], span: name_span }, true)
             }
         };
-        Ok(FnDecl { name, name_span, tparams, params, ret, effects, sig_end, ret_fn, requires, ensures, body, broken })
+        Ok(FnDecl { name, name_span, tparams, params, ret, effects, sig_end, ret_fn, requires, ensures, body, broken, is_const: false })
+    }
+
+    /// `const name: Type = value`
+    fn parse_const(&mut self) -> PResult<FnDecl> {
+        self.bump();
+        if let Tok::TypeIdent(n) = self.peek().clone() {
+            let lower = n.to_lowercase();
+            return Err(Diag::new("E0002", self.span(), format!("a constant's name starts with a lowercase letter, found `{n}`"))
+                .label("capitalised names are types and variants")
+                .help(format!("write `const {lower}: ... = ...` and use it as `{lower}`")));
+        }
+        let (name, name_span) = self.ident("a constant name")?;
+        let name = self.resolve_name(name);
+        let shown = crate::diag::clean(&name);
+        if *self.peek() != Tok::Colon {
+            return Err(self
+                .err_expected("`:` and a type")
+                .help(format!("a constant declares its type: `const {shown}: Int = 100`")));
+        }
+        self.bump();
+        let ty = self.parse_type()?;
+        let sig_end = self.last_end;
+        if *self.peek() != Tok::Eq {
+            return Err(self
+                .err_expected("`=` and the constant's value")
+                .help(format!("a constant always has a value: `const {shown}: {} = ...`", ty.name)));
+        }
+        self.bump();
+        let value = self.parse_expr()?;
+        let body = Block { span: value.span, stmts: vec![Stmt::Expr(value)] };
+        Ok(FnDecl { name, name_span, tparams: vec![], params: vec![], ret: Some(ty), effects: vec![], sig_end, ret_fn: None, requires: vec![], ensures: vec![], body, broken: false, is_const: true })
     }
 
     fn parse_fn_rest(&mut self) -> PResult<(Vec<Expr>, Vec<Expr>, Block)> {

@@ -1,4 +1,4 @@
-# Worm language reference (v0.10)
+# Worm language reference (v0.11)
 
 Worm is a small, statically typed language designed to be **written, checked
 and repaired by AI agents**. This file is the whole language. `worm spec`
@@ -91,7 +91,7 @@ There are **no implicit conversions**: use `to_float(i)`, `to_int(f)`,
 
 ## Declarations
 
-Only `fn`, `struct`, `enum`, `test` and `import` may appear at top level, in any order.
+Only `fn`, `const`, `struct`, `enum`, `test` and `import` may appear at top level, in any order.
 
 ```worm
 struct Point { x: Int, y: Int }
@@ -122,6 +122,37 @@ fn area(s: Shape) -> Float {
   inferred.
 - The value of a function is the value of the **last expression** in its body;
   `return` exits early.
+
+### Constants
+
+```worm
+const max_cols: Int = 702
+const origin: Point = Point(x: 0, y: 0)
+const width: Int = max_cols * 2 + len(header)      // may use other constants
+const header: List[Str] = ["name", "qty"]          // and functions, in any order
+```
+
+- A constant is a named value shared by the whole program: `const name: Type =
+  value`. The type is always written. The name starts with a lowercase letter,
+  like a variable (`const MAX: ...` is an error: capitalised names are types
+  and variants), and it is used by that name alone: `max_cols`, not
+  `max_cols()`.
+- The value is any **pure** expression: literals, constructors, operators,
+  calls to pure functions and other constants. An effect in it is an error
+  (E0304); write a function instead.
+- A constant never changes (assigning to it is E0207). Its value is copied
+  like any other, so `var xs = header` followed by changes to `xs` leaves
+  `header` as it was.
+- It is computed once, the first time it is read, and kept. If computing it
+  fails (an index out of bounds, a failed contract), that is a runtime error
+  where it was first read.
+- A constant may not depend on itself, directly or through functions and
+  other constants (E0509).
+- Constants and functions share one set of names. A local variable or
+  parameter may reuse the name of a public constant, and then hides it.
+  `private const` keeps a constant inside its file (see Modules).
+- A `match` pattern cannot name a constant (E0206): `limit => ...` would bind
+  a new variable. Compare in a guard: `n if n == limit => ...`.
 
 ## Statements
 
@@ -409,17 +440,17 @@ import "lib/vec2.worm"        // path relative to the file containing the import
 ```
 
 Imports are transitive (what an imported file imports is visible too) and a
-file imported twice is loaded once. An import makes every top-level `fn`, `struct` and `enum` of that file
+file imported twice is loaded once. An import makes every top-level `fn`, `const`, `struct` and `enum` of that file
 visible, as if it were written in this file. Names are global across the whole
 program, so they (and test names) must be unique (E0206) -- except declarations
-marked `private`: `private fn helper(...)`, `private struct State { ... }`,
+marked `private`: `private fn helper(...)`, `private const limit: Int = 10`, `private struct State { ... }`,
 `private enum Mode { Plain, Quoted }` (its variants are private with it). They
 exist only inside their own file: other files cannot name them and may declare
 their own `helper`, `State` or `Plain`. Make everything that is not part of a
 file's interface private. (A public function may still return a private type;
 other files can pass such a value around, print it, compare it and read its
 fields, but not name its type, build it or match
-it. A variable cannot have the name of a private function of its file.) Importing the same file twice, or in a
+it. A variable cannot have the name of a private function or constant of its file.) Importing the same file twice, or in a
 cycle, is harmless. An imported file may have its own `main` (a demo); only the
 `main` of the file you run is the entry point. `worm test main.worm` runs only
 the tests of `main.worm`, `worm test main.worm --all` also those of every
@@ -589,11 +620,11 @@ Compile time (`worm check`):
 | E0204 | wrong arguments (count, named vs positional, missing fields) |
 | E0205 | unknown field |
 | E0206 | duplicate or reserved name |
-| E0207 | assignment to an immutable or captured variable, a function, or a temporary value |
+| E0207 | assignment to an immutable or captured variable, a function, a constant, or a temporary value |
 | E0301 | effect not declared in the signature |
 | E0302 | unknown effect name, or an effect variable used where it is not allowed |
 | E0303 | effect not granted by `--allow` |
-| E0304 | effect, `?` or `return` used inside a contract |
+| E0304 | effect, `?` or `return` used inside a contract; effect in the value of a constant |
 | E0401 | non-exhaustive `match` (or one with so many combinations that it cannot be verified: add `_ =>`) |
 | E0402 | pattern does not fit the matched type |
 | E0501 | unused `Result` |
@@ -604,6 +635,7 @@ Compile time (`worm check`):
 | E0504 | `return` inside a lambda |
 | E0505 | missing or invalid `main` |
 | E0506 | imported file cannot be read |
+| E0509 | a constant that depends on itself |
 
 Run time (`worm run`, `worm test`):
 
@@ -644,3 +676,4 @@ Run time (`worm run`, `worm test`):
 | `try` / `catch`, `raise` | `Result[T, E]` + `?` / `match` |
 | `impl` / methods / classes | plain functions; call them as `value.f(args)` |
 | `for i in 0..n` | `for i in range(0, n)` |
+| `const MAX: usize = 10;`, `MAX = 10` at top level, `static` | `const max: Int = 10` |

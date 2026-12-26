@@ -310,6 +310,8 @@ impl std::hash::Hasher for Fnv {
 pub struct Interp<'a> {
     src: &'a str,
     fns: HashMap<&'a str, &'a FnDecl, FastHash>,
+    /// Constants, each computed at its first use and then kept.
+    consts: HashMap<&'a str, Option<Value<'a>>, FastHash>,
     structs: HashMap<&'a str, &'a StructDecl, FastHash>,
     env_pool: Vec<Env<'a>>,
     depth: usize,
@@ -329,10 +331,14 @@ impl<'a> Interp<'a> {
     pub fn new(prog: &'a Program, src: &'a str, args: Vec<String>) -> Self {
         let mut fns = HashMap::default();
         let mut structs = HashMap::default();
+        let mut consts = HashMap::default();
         let mut payload_variants = std::collections::HashSet::new();
         for item in &prog.items {
             match item {
                 Item::Fn(f) => {
+                    if f.is_const {
+                        consts.insert(f.name.as_str(), None);
+                    }
                     fns.insert(f.name.as_str(), f);
                 }
                 Item::Struct(s) => {
@@ -344,7 +350,7 @@ impl<'a> Interp<'a> {
                 _ => {}
             }
         }
-        Interp { src, fns, structs, env_pool: Vec::new(), payload_variants, depth: 0, stack_floor: 0, steps_left: u64::MAX, fs_root: None, args, print_to_stderr: false }
+        Interp { src, fns, consts, structs, env_pool: Vec::new(), payload_variants, depth: 0, stack_floor: 0, steps_left: u64::MAX, fs_root: None, args, print_to_stderr: false }
     }
 
     pub fn run_main(&mut self) -> Result<(), Diag> {
@@ -527,6 +533,23 @@ impl<'a> Interp<'a> {
     }
 
     /// Call a function value (closure or named function).
+    /// A name that is not a local variable: a constant or a function.
+    fn global(&mut self, n: &'a str, span: Span) -> R<'a, Value<'a>> {
+        if self.consts.is_empty() {
+            return Ok(Value::FnRef(n));
+        }
+        match self.consts.get(n) {
+            None => Ok(Value::FnRef(n)),
+            Some(Some(v)) => Ok(v.clone()),
+            Some(None) => {
+                let f = self.fns[n];
+                let v = self.call_fn(f, vec![], span)?;
+                self.consts.insert(n, Some(v.clone()));
+                Ok(v)
+            }
+        }
+    }
+
     fn call_value(&mut self, f: &Value<'a>, args: Vec<Value<'a>>, span: Span) -> R<'a, Value<'a>> {
         match f {
             Value::Closure(c) => {
@@ -790,10 +813,10 @@ impl<'a> Interp<'a> {
         match &e.kind {
             ExprKind::Int(n) => Ok(Value::Int(*n)),
             ExprKind::Bool(b) => Ok(Value::Bool(*b)),
-            ExprKind::Var(n) => Ok(match env.get(n) {
-                Some(v) => v.clone(),
-                None => Value::FnRef(n),
-            }),
+            ExprKind::Var(n) => match env.get(n) {
+                Some(v) => Ok(v.clone()),
+                None => self.global(n, e.span),
+            },
             ExprKind::Binary(op, l, r) if !matches!(op, BinOp::And | BinOp::Or) => {
                 let lv = self.eval_expr(l, env)?;
                 let rv = self.eval_expr(r, env)?;
@@ -883,7 +906,7 @@ impl<'a> Interp<'a> {
             }
             ExprKind::Var(n) => match env.get(n) {
                 Some(v) => v.clone(),
-                None => Value::FnRef(n),
+                None => self.global(n, e.span)?,
             },
             ExprKind::Take(inner) => match {
                 COPY_AT.with(|c| c.set(inner.span.start));

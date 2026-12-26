@@ -550,6 +550,7 @@ pub struct FnSig {
     pub params: Vec<(String, Type)>,
     pub ret: Type,
     pub effects: Vec<String>,
+    pub is_const: bool,
 }
 
 #[derive(Clone, Default)]
@@ -616,6 +617,11 @@ struct Var {
 }
 
 struct Checker {
+    /// Top-level names each function or constant mentions (for constants
+    /// that depend on themselves).
+    refs: HashMap<String, Vec<String>>,
+    /// Is the body being checked the value of a constant?
+    in_const: bool,
     /// End of the root file in the joined source; imported files follow it.
     root_end: usize,
     /// Are effect variables (`! e`) allowed where types are being resolved?
@@ -657,6 +663,8 @@ const BUILTIN_TYPES: usize = 10;
 
 pub fn check(prog: &Program, src: &str, root_end: usize) -> CheckResult {
     let mut c = Checker {
+        refs: HashMap::new(),
+        in_const: false,
         src: src.to_string(),
         root_end,
         evars_ok: false,
@@ -684,6 +692,7 @@ pub fn check(prog: &Program, src: &str, root_end: usize) -> CheckResult {
             _ => {}
         }
     }
+    c.const_cycles(prog);
     let main_effects = c.fns.get("main").map(|s| s.effects.clone());
     c.diags.sort_by_key(|d| d.span.start);
     CheckResult { diags: c.diags, main_effects }
@@ -694,6 +703,54 @@ fn names(tp: &[(String, Span)]) -> Vec<String> {
 }
 
 impl Checker {
+    fn mention(&mut self, name: &str) {
+        if !self.ctx.is_test {
+            let list = self.refs.entry(self.ctx.name.clone()).or_default();
+            if !list.iter().any(|n| n == name) {
+                list.push(name.to_string());
+            }
+        }
+    }
+
+    /// A constant whose value needs the constant itself, directly or
+    /// through other constants and functions, could never be computed.
+    fn const_cycles(&mut self, prog: &Program) {
+        for item in &prog.items {
+            let Item::Fn(f) = item else { continue };
+            if !f.is_const {
+                continue;
+            }
+            // Depth-first search for a path back to `f`.
+            let mut path: Vec<(String, usize)> = vec![(f.name.clone(), 0)];
+            let mut seen: Vec<String> = Vec::new();
+            let mut found: Option<Vec<String>> = None;
+            while let Some((cur, i)) = path.last().cloned() {
+                let next = self.refs.get(&cur).and_then(|l| l.get(i)).cloned();
+                path.last_mut().unwrap().1 += 1;
+                match next {
+                    None => {
+                        path.pop();
+                    }
+                    Some(n) if n == f.name => {
+                        found = Some(path.iter().map(|(p, _)| p.clone()).collect());
+                        break;
+                    }
+                    Some(n) if seen.contains(&n) => {}
+                    Some(n) => {
+                        seen.push(n.clone());
+                        path.push((n, 0));
+                    }
+                }
+            }
+            if let Some(chain) = found {
+                let shown: Vec<String> = chain.iter().chain([&f.name]).map(|n| format!("`{}`", crate::diag::clean(n))).collect();
+                self.err(Diag::new("E0509", f.name_span, format!("constant `{}` depends on itself", f.name))
+                    .label("its value needs its own value")
+                    .help(format!("the chain is {}; a constant may use other constants and functions, but not ones that lead back to it", shown.join(" -> "))));
+            }
+        }
+    }
+
     fn err(&mut self, mut d: Diag) {
         // `expected Tree, found Tree`: one of them is another file's private type.
         if d.code == "E0101" && d.help.is_none() && d.message.contains(crate::diag::PRIVATE_MARK) {
@@ -815,8 +872,9 @@ impl Checker {
                     self.err(Diag::new(
                         "E0206",
                         f.name_span,
-                        format!("function `{}` is defined more than once", f.name),
-                    ));
+                        format!("{} `{}` is defined more than once", if f.is_const { "constant" } else { "function" }, f.name),
+                    )
+                    .help("functions and constants share one set of names"));
                     continue;
                 }
                 self.check_tparams(&f.tparams);
@@ -853,7 +911,7 @@ impl Checker {
                         .help("read command-line arguments with `args()` (effect `env`)"));
                     }
                 }
-                self.fns.insert(f.name.clone(), FnSig { tparams: names(&f.tparams), params, ret, effects });
+                self.fns.insert(f.name.clone(), FnSig { tparams: names(&f.tparams), params, ret, effects, is_const: f.is_const });
             }
         }
         self.tparams.clear();
@@ -1035,6 +1093,7 @@ impl Checker {
         self.tparams = sig.tparams.clone();
         self.ctx = Ctx::new(&f.name, false, sig.ret.clone(), sig.effects.clone(), f.sig_end, !f.effects.is_empty());
         self.ret_fn = f.ret_fn;
+        self.in_const = f.is_const;
         self.fn_diags = self.diags.len();
         self.evars_ok = true;
         self.scopes = vec![HashMap::new()];
@@ -1072,12 +1131,16 @@ impl Checker {
             let mut d = Diag::new(
                 "E0101",
                 span,
-                format!("function `{}` returns `{}`, but its body evaluates to `{t}`", f.name, sig.ret),
+                if f.is_const {
+                    format!("constant `{}` is declared as `{}`, but its value is `{t}`", f.name, sig.ret)
+                } else {
+                    format!("function `{}` returns `{}`, but its body evaluates to `{t}`", f.name, sig.ret)
+                },
             )
             .label(format!("expected `{}`", sig.ret));
             d = match Self::mismatch_hint(&sig.ret, &t) {
                 Some(h) => d.help(h),
-                None if t == Type::Unit => d.help(format!(
+                None if t == Type::Unit && !f.is_const => d.help(format!(
                     "make the last line of the body an expression of type `{}`, or use `return`",
                     sig.ret
                 )),
@@ -1086,6 +1149,7 @@ impl Checker {
             self.err(d);
         }
         self.tparams.clear();
+        self.in_const = false;
     }
 
     fn check_test(&mut self, t: &TestDecl) {
@@ -1328,6 +1392,12 @@ impl Checker {
                         v.used.set(false);
                     }
                     match found {
+                        None if self.fns.get(root).is_some_and(|s| s.is_const) => self.err(Diag::new(
+                            "E0207",
+                            span,
+                            format!("cannot assign to `{root}`: it is a constant"),
+                        )
+                        .help(format!("a constant never changes; copy it into a variable first: `var x = {root}`"))),
                         None if self.fns.contains_key(root) || BUILTINS.contains(&root) => self.err(Diag::new(
                             "E0207",
                             span,
@@ -1658,6 +1728,7 @@ impl Checker {
                 let mut result: Option<Type> = None;
                 for arm in arms {
                     self.scopes.push(HashMap::new());
+                    self.const_in_pattern(&arm.pat);
                     self.pattern(&arm.pat, &st);
                     if let Some(g) = &arm.guard {
                         let gt = self.expr(g);
@@ -1794,6 +1865,10 @@ impl Checker {
             format!("fn({}) => {name}({})", ps.join(", "), ps.join(", "))
         };
         if let Some(s) = self.fns.get(name).cloned() {
+            self.mention(name);
+            if s.is_const {
+                return s.ret;
+            }
             if s.tparams.is_empty() {
                 return Type::Fn(s.params.iter().map(|(_, t)| t.clone()).collect(), Box::new(s.ret), s.effects);
             }
@@ -2019,6 +2094,13 @@ impl Checker {
                     at_span,
                     format!("`{kind}` clauses must be pure, but `{callee}` performs effect `{eff}`"),
                 ));
+            } else if self.in_const {
+                self.err(Diag::new(
+                    "E0304",
+                    at_span,
+                    format!("the value of constant `{cur}` must be pure, but `{callee}` performs effect `{eff}`"),
+                )
+                .help(format!("a constant is computed without effects; make it a function instead: `fn {cur}() -> ... ! {eff} {{ ... }}`")));
             } else if !self.ctx.reported.contains(eff) {
                 self.ctx.reported.push(eff.clone());
                 let what = if self.ctx.is_test { "test" } else { "function" };
@@ -2315,6 +2397,23 @@ impl Checker {
             return Type::Hole;
         }
         let what = format!("function `{name}`");
+        if self.fns.contains_key(name) {
+            self.mention(name);
+        }
+        if let Some(s) = self.fns.get(name).filter(|s| s.is_const).cloned() {
+            for a in args {
+                self.expr(&a.value);
+            }
+            let mut d = Diag::new("E0204", name_span, format!("`{name}` is a constant, not a function"))
+                .label("called here");
+            d = match (&s.ret, args.is_empty()) {
+                (Type::Fn(..), _) => d.help(format!("it holds a function: call that with `({name})(...)`")),
+                (_, true) => d.help(format!("write just `{name}`")).fix(Span::new(name_span.end, self.src[name_span.end..].find(')').map_or(name_span.end, |i| name_span.end + i + 1)), String::new()),
+                _ => d.help(format!("write just `{name}`; a constant takes no arguments")),
+            };
+            self.err(d);
+            return if matches!(s.ret, Type::Fn(..)) { Type::Hole } else { s.ret };
+        }
         let (params, ret, effects, nvars): (Vec<Type>, Type, Vec<String>, usize) =
             if let Some(s) = self.fns.get(name) {
                 let tp = &s.tparams;
@@ -2417,6 +2516,20 @@ impl Checker {
             }
         }
         self.pattern_inner(p, ty);
+    }
+
+    /// `match n { limit => ... }` would not compare with the constant
+    /// `limit`: it would bind a new variable that matches everything.
+    fn const_in_pattern(&mut self, p: &Pattern) {
+        match &p.kind {
+            PatKind::Bind(n) if self.lookup(n).is_none() && self.fns.get(n).is_some_and(|s| s.is_const) => {
+                self.err(Diag::new("E0206", p.span, format!("`{n}` is a constant; a pattern cannot compare with it"))
+                    .label("this would bind a new variable that matches anything")
+                    .help(format!("compare in a guard: `x if x == {n} => ...`, or pick another name to bind the value")));
+            }
+            PatKind::Tuple(subs) | PatKind::Variant(_, subs) => subs.iter().for_each(|s| self.const_in_pattern(s)),
+            _ => {}
+        }
     }
 
     fn pattern_inner(&mut self, p: &Pattern, ty: &Type) {
